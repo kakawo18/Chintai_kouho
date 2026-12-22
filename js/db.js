@@ -66,7 +66,11 @@
         onChange(snap.docs.map(function (doc) {
           // 送信前の日時は既定では null になり、追加した直後の物件が
           // 「新しい順」の末尾に落ちてしまう。端末の時刻で仮に埋める。
-          return Chintai.model.normalize(doc.id, doc.data({ serverTimestamps: 'estimate' }));
+          var p = Chintai.model.normalize(doc.id, doc.data({ serverTimestamps: 'estimate' }));
+          // 仮の時刻は秒未満が切り捨てられていて、直前に追加した物件より古く見えることがある。
+          // その秒の終わりとして扱い、追加したばかりの物件が必ず先頭に来るようにする。
+          if (doc.metadata.hasPendingWrites && doc.get('createdAt') === null) p.createdAt += 999;
+          return p;
         }));
       }
       onSync({
