@@ -15,15 +15,147 @@ service cloud.firestore {
 
       // 共有ID（roomId）を知っている人だけがこのパスに到達できる。
       // 匿名認証を必須にして、未認証のクライアントからのアクセスを弾く。
+      //
+      // そのうえで、同じ部屋にいる相手にも「他人になりすました書き込み」は許さない。
+      // 部屋の中では読み書きも削除も自由だが、次の4点はルール側で強制する。
+      //   ・表示名を書けるのは本人だけ
+      //   ・createdBy / updatedBy / コメントの uid には自分の uid しか入れられない
+      //   ・★は自分のぶんしか書き換えられない
+      //   ・決めた項目・決めた長さしか保存できない
+      // クライアント（js/db.js）が行儀よく書いていることに頼らないための線引き。
+      function signedIn() {
+        return request.auth != null;
+      }
+
       match /members/{uid} {
-        allow read, write: if request.auth != null;
+        allow read: if signedIn();
+        // 表示名を書き換えられるのは本人だけ。
+        // ここを開けると、同じ部屋の相手の表示名を勝手に変えられてしまう。
+        allow delete: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['nickname', 'lastSeenAt'])
+          && request.resource.data.nickname is string
+          && request.resource.data.nickname.size() <= 100
+          && (!('lastSeenAt' in request.resource.data)
+              || request.resource.data.lastSeenAt is timestamp);
       }
 
       match /properties/{propertyId} {
-        allow read, write: if request.auth != null;
+
+        // ここから下の検査は「今回書き込む項目」(c) だけを見る。
+        // 物件の全体を見ると、上限を決める前に保存された長いメモが1つ残っているだけで、
+        // その物件は★を付けることすらできなくなる。
+        // 新しく入る値は必ずどれかの検査を通るので、守りは弱くならない。
+
+        // 保存してよい項目。ここに無いキーが混じった書き込みは弾く。
+        // 項目を増やすときは、ここと下の検査の両方に足す（忘れると保存が一切通らなくなる）。
+        function knownKeys() {
+          return ['name', 'address', 'addressLevel', 'locationFixed', 'lat', 'lng',
+                  'rent', 'adminFee', 'depositMonths', 'keyMoneyMonths', 'layout',
+                  'areaSqm', 'structure', 'builtYear', 'floor', 'line', 'station', 'walkMin',
+                  'commuteMin', 'commuteNote', 'imageUrls', 'url', 'memo', 'ratings',
+                  'status', 'createdBy', 'updatedBy', 'createdAt', 'updatedAt'];
+        }
+
+        // 文字数の上限は js/model.js の TEXT_LIMITS と揃える。
+        function textOk(d, c, key, max) {
+          return !(key in c) || (d[key] is string && d[key].size() <= max);
+        }
+
+        // 型を見ないと、家賃の欄に巨大な文字列を入れられてしまう
+        function numberOk(d, c, key) {
+          return !(key in c) || d[key] == null || d[key] is number;
+        }
+
+        function timeOk(d, c, key) {
+          return !(key in c) || d[key] is timestamp || d[key] is number;
+        }
+
+        function shapeOk(d, c) {
+          return c.hasOnly(knownKeys())
+            && textOk(d, c, 'name', 200)
+            && textOk(d, c, 'address', 300)
+            && textOk(d, c, 'addressLevel', 20)
+            && textOk(d, c, 'layout', 40)
+            && textOk(d, c, 'structure', 40)
+            && textOk(d, c, 'line', 60)
+            && textOk(d, c, 'station', 60)
+            && textOk(d, c, 'commuteNote', 200)
+            && textOk(d, c, 'url', 2000)
+            && textOk(d, c, 'memo', 2000)
+            && textOk(d, c, 'status', 20)
+            && numberOk(d, c, 'lat')
+            && numberOk(d, c, 'lng')
+            && numberOk(d, c, 'rent')
+            && numberOk(d, c, 'adminFee')
+            && numberOk(d, c, 'depositMonths')
+            && numberOk(d, c, 'keyMoneyMonths')
+            && numberOk(d, c, 'areaSqm')
+            && numberOk(d, c, 'builtYear')
+            && numberOk(d, c, 'floor')
+            && numberOk(d, c, 'walkMin')
+            && numberOk(d, c, 'commuteMin')
+            && timeOk(d, c, 'createdAt')
+            && timeOk(d, c, 'updatedAt')
+            && (!('locationFixed' in c) || d.locationFixed is bool)
+            // 一覧の中身は1件ずつ調べられないので、つなげた長さで抑える
+            && (!('imageUrls' in c) || (d.imageUrls is list && d.imageUrls.size() <= 10
+                  && d.imageUrls.join(' ').size() <= 20010));
+        }
+
+        // 変更してよい★は自分のぶんだけ。相手の評価は動かせない。
+        function ratingsOnlyMine() {
+          return request.resource.data.get('ratings', {})
+            .diff(resource.data.get('ratings', {}))
+            .affectedKeys().hasOnly([request.auth.uid])
+            && ratingOk(request.resource.data.get('ratings', {}).get(request.auth.uid, null));
+        }
+
+        function ratingOk(value) {
+          return value == null || (value is number && value >= 0 && value <= 5);
+        }
+
+        allow read: if signedIn();
+
+        // 新規作成では ratings の中身を縛っていない。
+        // JSONの読み込み（js/db.js の bulkWrite）が、書き出した時点の
+        // 二人ぶんの★をそのまま復元するため。
+        // 削除はもともと部屋の全員に許しているので、
+        // 「消して作り直す」経路まで塞いでも実効的な守りにはならない。
+        allow create: if signedIn()
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.updatedBy == request.auth.uid
+          && request.resource.data.get('ratings', {}) is map
+          && request.resource.data.get('ratings', {}).size() <= 20
+          && request.resource.data.get('ratings', {}).values().join(' ').size() <= 200
+          && shapeOk(request.resource.data, request.resource.data.keys());
+
+        // createdBy と ratings は get(キー, 既定値) で読む。
+        // 項目が増える前に保存された物件はこれらを持っておらず、
+        // 素で参照すると評価エラー（＝拒否）になって編集できなくなる。
+        allow update: if signedIn()
+          && request.resource.data.updatedBy == request.auth.uid
+          && request.resource.data.get('createdBy', '') == resource.data.get('createdBy', '')
+          && ratingsOnlyMine()
+          && shapeOk(request.resource.data,
+                     request.resource.data.diff(resource.data).affectedKeys());
+
+        allow delete: if signedIn();
 
         match /comments/{commentId} {
-          allow read, write: if request.auth != null;
+          allow read: if signedIn();
+          allow create: if signedIn()
+            && request.resource.data.keys().hasOnly(['uid', 'text', 'createdAt'])
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.text is string
+            && request.resource.data.text.size() > 0
+            && request.resource.data.text.size() <= 200
+            && (request.resource.data.createdAt is timestamp
+                || request.resource.data.createdAt is number);
+          // 書いたものは編集させない（あとから中身を差し替えられないように）。
+          // 消すのは、目に余るものを片付けられるよう部屋の全員に許す。
+          allow update: if false;
+          allow delete: if signedIn();
         }
       }
     }

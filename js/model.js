@@ -179,6 +179,40 @@
     })[0] || null;
   }
 
+  // href や src に入れてよいURLか。javascript: のような scheme を弾く。
+  //
+  // 値の入り口が3つある（共有相手の書き込み／JSONの読み込み／自分の手入力）ので、
+  // 入れるときだけでなく、出すときにも必ず通す。
+  // エスケープは属性からの脱出を防ぐが、scheme そのものは止められない。
+  function isHttpUrl(value) {
+    return /^https?:\/\//i.test(str(value));
+  }
+
+  // 保存できる長さの上限。firestore.rules と揃える。
+  // 超えたまま送るとサーバーに断られ、理由が利用者に分からないので、先にここで見る。
+  var TEXT_LIMITS = {
+    name: ['物件名', 200], address: ['住所', 300], layout: ['間取り', 40],
+    structure: ['構造', 40], line: ['路線', 60], station: ['最寄駅', 60],
+    commuteNote: ['通勤のメモ', 200], url: ['物件ページのURL', 2000], memo: ['メモ', 2000]
+  };
+
+  // 上限を超えた項目があれば { field, text } を返す。渡された項目だけを見る。
+  function findTooLong(data) {
+    var key = Object.keys(TEXT_LIMITS).filter(function (k) {
+      return typeof data[k] === 'string' && data[k].length > TEXT_LIMITS[k][1];
+    })[0];
+    if (key) {
+      return { field: key, text: TEXT_LIMITS[key][0] + 'が長すぎます（' + data[key].length +
+        '文字）。' + TEXT_LIMITS[key][1] + '文字までにしてください' };
+    }
+    var images = data.imageUrls || [];
+    if (images.length > 10) return { field: 'imageUrls', text: '画像は10件までにしてください' };
+    if (images.some(function (u) { return u.length > 2000; })) {
+      return { field: 'imageUrls', text: '画像のURLが長すぎます（2000文字まで）' };
+    }
+    return null;
+  }
+
   // Firestore から読んだ生データを、画面が前提にできる形に整える
   function normalize(id, raw) {
     var d = raw || {};
@@ -208,7 +242,9 @@
       walkMin: num(d.walkMin),
       commuteMin: num(d.commuteMin),
       commuteNote: str(d.commuteNote),
-      imageUrls: Array.isArray(d.imageUrls) ? d.imageUrls.filter(function (u) { return !!str(u); }) : [],
+      // http(s) だけを残す。手入力とJSONの読み込みには検証が無いため、
+      // ここで通しておかないと自動入力の経路にしか効かない。
+      imageUrls: Array.isArray(d.imageUrls) ? d.imageUrls.filter(isHttpUrl) : [],
       url: str(d.url),
       memo: str(d.memo),
       ratings: (d.ratings && typeof d.ratings === 'object') ? d.ratings : {},
@@ -417,7 +453,10 @@
     return list.map(function (raw) {
       // ID は保存先のパスになるので、使えない文字を含むものは新しく振り直す
       var id = raw && typeof raw.id === 'string' && /^[\w-]{1,128}$/.test(raw.id) ? raw.id : null;
-      return normalize(id, raw);
+      var p = normalize(id, raw);
+      var tooLong = findTooLong(p);
+      if (tooLong) throw new Error('「' + p.name.slice(0, 30) + '」の' + tooLong.text);
+      return p;
     });
   }
 
@@ -440,6 +479,8 @@
     parseBuiltYear: parseBuiltYear,
     findByUrl: findByUrl,
     canonicalUrl: canonicalUrl,
+    isHttpUrl: isHttpUrl,
+    findTooLong: findTooLong,
     monthlyTotal: monthlyTotal,
     initialCost: initialCost,
     buildingAge: buildingAge,

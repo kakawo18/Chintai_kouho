@@ -19,11 +19,17 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - name: 計算の確認
-        run: node --test test/unit/*.test.cjs
-      - name: 画面の確認に使う道具
+      - name: 計算と中継サーバーの確認
+        working-directory: test
+        run: npm run test:quick
+      - name: 残りの確認に使う道具
+        working-directory: test
         run: |
-          npm install --no-save --no-package-lock playwright@1.63.0 firebase-tools@14
+          npm ci
           npx playwright install --with-deps chromium
+      - name: Firestore ルールの確認
+        working-directory: test
+        run: npm run test:rules
       - name: 画面の確認
-        run: npx firebase emulators:exec --only firestore,auth --project chintai-fecf9 "node test/run.cjs"
+        working-directory: test
+        run: npm run test:app

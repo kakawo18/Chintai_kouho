@@ -5,6 +5,7 @@ h.run('integrity', async t => {
   const a = await t.user('たろう'), b = await t.user('はなこ');
   const [pa, pb] = await Promise.all([a.open(), b.open()]);
   await Promise.all([h.ready(pa), h.ready(pb)]);
+  await h.met([[pa, 'たろう'], [pb, 'はなこ']]);
   const [id] = await h.seed(pa, [{ name: '共有A', rent: 80000, url: 'https://suumo.jp/chintai/jnc_1/' }]);
   await Promise.all([h.cards(pa, 1), h.cards(pb, 1)]);
   const openEdit = async p => { await p.evaluate(() => document.querySelector('.card').click()); await p.click('#detail-edit'); };
@@ -142,5 +143,41 @@ h.run('integrity', async t => {
     await pa.waitForFunction(() => /削除した物件/.test(document.getElementById('status-toast').textContent));
     await pa.click('#btn-add');
     t.check('保存できなかった内容を＋から取り戻せる', await pa.inputValue('[name=memo]') === '長いメモ');
+  });
+
+  await t.step('続けて追加したときの並び', async () => {
+    const u = await t.user('たろう');
+    const page = await u.open(t.room + '-order');
+    await h.ready(page);
+    // 送信が終わる前の一瞬も含めて、描画に使われた並びをすべて記録する
+    await page.evaluate(() => {
+      const M = Chintai.model, sort = M.sort;
+      window.orders = [];
+      M.sort = (list, key) => { const r = sort(list, key); window.orders.push(r.map(p => Number(p.name))); return r; };
+    });
+    for (let n = 1; n <= 12; n++) {
+      await page.evaluate(i => { Chintai.db.addProperty({ name: String(i), lat: 35, lng: 139, status: 'interested', ratings: {} }); }, n);
+      await h.cards(page, n);
+      await h.sleep(80);
+    }
+    const wrong = await page.evaluate(() => orders.filter(o => o.some((n, i) => i && n > o[i - 1])));
+    t.check('追加したばかりの物件が、送信中もずっと先頭に出る', wrong.length === 0, JSON.stringify(wrong[0]));
+  });
+
+  await t.step('詳細を開いたあとに名前が変わる', async () => {
+    const room = t.room + '-name';
+    const pages = [];
+    for (const name of ['たろう', 'はなこ']) pages.push(await (await t.user(name)).open(room));
+    const [mine, theirs] = pages;
+    for (const p of pages) await h.ready(p);
+    await h.met([[mine, 'たろう'], [theirs, 'はなこ']]);
+    await h.seed(theirs, [{ name: '名前の確認' }]);
+    await h.cards(mine, 1);
+    await mine.click('.card');
+    await mine.fill('#comment-input', '書きかけ');
+    await theirs.evaluate(() => Chintai.db.setNickname('花子'));
+    await mine.waitForFunction(() => /花子/.test(document.getElementById('detail-view').textContent));
+    t.check('開いている詳細の名前も変わり、書きかけのコメントは残る',
+      await mine.inputValue('#comment-input') === '書きかけ');
   });
 });

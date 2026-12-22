@@ -717,6 +717,14 @@
     }
     data.builtYear = year;
 
+    // 保存ボタンは type="button" なので <input type="url"> の検証は走らない。ここで見る。
+    if (data.url && !M.isHttpUrl(data.url)) {
+      problem = problem || { field: 'url', text: '物件ページのURLは http:// か https:// で始めてください' };
+    }
+    if (!data.imageUrls.every(M.isHttpUrl)) {
+      problem = problem || { field: 'imageUrls', text: '画像のURLは http:// か https:// で始めてください' };
+    }
+
     return { data: data, problem: problem };
   }
 
@@ -743,9 +751,13 @@
       form().name.focus();
       return;
     }
-    if (result.problem) {
-      Chintai.ui.toast(result.problem.text);
-      form()[result.problem.field].focus();
+    // 長さは変えた項目だけを見る。上限を決める前からある長いメモのせいで、
+    // 家賃を直すこともできなくなるのを避ける。
+    var patch = current ? changedOnly(data) : data;
+    var problem = result.problem || M.findTooLong(patch);
+    if (problem) {
+      Chintai.ui.toast(problem.text);
+      form()[problem.field].focus();
       return;
     }
     if (data.lat === null || data.lng === null) {
@@ -758,7 +770,6 @@
       if (dup && !confirm('同じURLの物件「' + dup.name + '」が登録済みです。それでも追加しますか？')) return;
       handlers.onSave(null, data, rating, snapshot());
     } else {
-      var patch = changedOnly(data);
       var newRating = rating === opened.rating ? undefined : rating;
       if (Object.keys(patch).length || newRating !== undefined) {
         handlers.onSave(current.id, patch, newRating, snapshot());
