@@ -149,6 +149,22 @@ const ready = page => page.waitForFunction(() => {
   const c = window.Chintai;
   return c && c.db.currentUid() && /^\d+件/.test(document.getElementById('list-count').textContent);
 });
+
+// 全員の画面に全員の名前が出るまで待つ。
+// エミュレータは、ほぼ同時の「購読」と「書き込み」が重なると変更の通知を落とすことがある
+// （アプリを使わず SDK だけでも起きることを確認済み）。次の変更があれば届くので、
+// 出ない名前があれば、その人の参加記録を書き直して促す。
+async function met(users) {
+  const seen = (page, name) => page.waitForFunction(
+    n => document.getElementById('members-view').textContent.includes(n), name, { timeout: 1500 }).then(() => true, () => false);
+  for (let i = 0; i < 6; i++) {
+    const all = await Promise.all(users.flatMap(([page]) => users.map(([, name]) => seen(page, name))));
+    if (all.every(Boolean)) return;
+    for (const [page, name] of users) await page.evaluate(n => { Chintai.db.setNickname(n); }, name);
+  }
+  throw new Error('参加者の名前がそろわない');
+}
+
 const cards = (page, n) => page.waitForFunction(k => document.querySelectorAll('.card').length === k, n);
 
-module.exports = { run, seed, stored, ready, cards, sleep, serve, handler, PIXEL, ROOT, WORKER };
+module.exports = { run, seed, stored, ready, met, cards, sleep, serve, handler, PIXEL, ROOT, WORKER };

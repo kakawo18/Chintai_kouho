@@ -60,7 +60,7 @@
         selectedId = null;
         ui.showList();
       } else {
-        var sig = JSON.stringify(p);
+        var sig = signatureOf(p);
         if (sig !== detailSignature) {
           detailSignature = sig;
           ui.showDetail(p, ctx());
@@ -69,11 +69,19 @@
     }
   }
 
+  // 詳細に出ている内容の目印。これが変わったときだけ描き直す。
+  // 表示名も含める。相手の名前はあとから届くことがあり、含めないと「相手」のまま残る。
+  function signatureOf(p) {
+    return JSON.stringify([p, Object.keys(members).sort().map(function (id) {
+      return [id, members[id].nickname];
+    })]);
+  }
+
   function selectProperty(id) {
     selectedId = id;
     var p = findProperty(id);
     if (!p) return;
-    detailSignature = JSON.stringify(p);
+    detailSignature = signatureOf(p);
     ui.showDetail(p, ctx());
     Chintai.map.focus(p);   // 詳細が出たあとの、隠れていない範囲に合わせる
     render();

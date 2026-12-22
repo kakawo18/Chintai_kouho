@@ -5,6 +5,7 @@ h.run('integrity', async t => {
   const a = await t.user('たろう'), b = await t.user('はなこ');
   const [pa, pb] = await Promise.all([a.open(), b.open()]);
   await Promise.all([h.ready(pa), h.ready(pb)]);
+  await h.met([[pa, 'たろう'], [pb, 'はなこ']]);
   const [id] = await h.seed(pa, [{ name: '共有A', rent: 80000, url: 'https://suumo.jp/chintai/jnc_1/' }]);
   await Promise.all([h.cards(pa, 1), h.cards(pb, 1)]);
   const openEdit = async p => { await p.evaluate(() => document.querySelector('.card').click()); await p.click('#detail-edit'); };
@@ -161,5 +162,22 @@ h.run('integrity', async t => {
     }
     const wrong = await page.evaluate(() => orders.filter(o => o.some((n, i) => i && n > o[i - 1])));
     t.check('追加したばかりの物件が、送信中もずっと先頭に出る', wrong.length === 0, JSON.stringify(wrong[0]));
+  });
+
+  await t.step('詳細を開いたあとに名前が変わる', async () => {
+    const room = t.room + '-name';
+    const pages = [];
+    for (const name of ['たろう', 'はなこ']) pages.push(await (await t.user(name)).open(room));
+    const [mine, theirs] = pages;
+    for (const p of pages) await h.ready(p);
+    await h.met([[mine, 'たろう'], [theirs, 'はなこ']]);
+    await h.seed(theirs, [{ name: '名前の確認' }]);
+    await h.cards(mine, 1);
+    await mine.click('.card');
+    await mine.fill('#comment-input', '書きかけ');
+    await theirs.evaluate(() => Chintai.db.setNickname('花子'));
+    await mine.waitForFunction(() => /花子/.test(document.getElementById('detail-view').textContent));
+    t.check('開いている詳細の名前も変わり、書きかけのコメントは残る',
+      await mine.inputValue('#comment-input') === '書きかけ');
   });
 });

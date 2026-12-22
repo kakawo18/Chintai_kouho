@@ -8,6 +8,7 @@ h.run('core', async t => {
   const a = await t.user('たろう'), b = await t.user('はなこ');
   const [pa, pb] = await Promise.all([a.open(), b.open()]);
   await Promise.all([h.ready(pa), h.ready(pb)]);
+  await h.met([[pa, 'たろう'], [pb, 'はなこ']]);
 
   const autofill = async property => {
     a.property = Object.assign({}, base, property);
@@ -82,6 +83,8 @@ h.run('core', async t => {
 
   await t.step('評価とコメントの共有', async () => {
     for (const p of [pa, pb]) await p.evaluate(() => document.querySelector('.card').click());
+    // コメントの購読が始まってから書き込む（理由は helpers.cjs の met と同じ）
+    for (const p of [pa, pb]) await p.waitForFunction(() => /まだコメント/.test(document.getElementById('comment-list').textContent));
     await pb.click('#detail-rating .star:nth-child(5)');
     await pb.fill('#comment-input', '日当たりが良い');
     await pb.press('#comment-input', 'Enter');
