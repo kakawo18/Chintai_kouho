@@ -7,6 +7,9 @@
   var NICK_KEY = 'chintai_nickname';
   var VIEW_KEY = 'chintai_view_state';
   var EXTRACT_KEY = 'chintai_extract_config';
+  var ROOMS_KEY = 'chintai_rooms';
+  var DRAFT_KEY = 'chintai_draft';
+  var WELCOMED_KEY = 'chintai_welcomed';
 
   function safeGet(key) {
     try { return localStorage.getItem(key); } catch (e) { return null; }
@@ -36,17 +39,60 @@
   // URL の共有ID が最優先。次に端末の保存値。どちらも無ければ新しい部屋を作る。
   function resolveRoomId() {
     var fromUrl = roomFromHash();
+    var saved = safeGet(ROOM_KEY);
     if (fromUrl) {
+      // 共有URLを開くと、それまで使っていたリストのIDは上書きされる。
+      // 控えておかないと、自分のリストに二度と戻れなくなる。
+      if (saved && saved !== fromUrl) rememberRoom(saved);
       safeSet(ROOM_KEY, fromUrl);
       return { id: fromUrl, joined: true };
     }
-    var saved = safeGet(ROOM_KEY);
     if (saved) return { id: saved, joined: false };
 
     var created = newRoomId();
     safeSet(ROOM_KEY, created);
     return { id: created, joined: false, created: true };
   }
+
+  function readJson(key, fallback) {
+    try {
+      return JSON.parse(safeGet(key)) || fallback;
+    } catch (e) {
+      return fallback;
+    }
+  }
+
+  // この端末で開いたことのあるリスト。新しく開いた順に並べて返す。
+  function listRooms() {
+    var rooms = readJson(ROOMS_KEY, []);
+    return Array.isArray(rooms) ? rooms : [];
+  }
+
+  // info は { count, label }。どのリストだったかを後で見分けるための手がかり。
+  function rememberRoom(id, info) {
+    var rooms = listRooms();
+    var old = rooms.filter(function (r) { return r.id === id; })[0];
+    var entry = Object.assign({ id: id }, old, info, { openedAt: Date.now() });
+    rooms = [entry].concat(rooms.filter(function (r) { return r.id !== id; }));
+    safeSet(ROOMS_KEY, JSON.stringify(rooms.slice(0, 20)));
+  }
+
+  // 新規登録の書きかけ。部屋ごとに分け、別のリストに混ざらないようにする。
+  function loadDraft(roomId) {
+    var d = readJson(DRAFT_KEY, null);
+    return d && d.room === roomId ? d.form : null;
+  }
+
+  function saveDraft(roomId, form) {
+    safeSet(DRAFT_KEY, JSON.stringify({ room: roomId, form: form }));
+  }
+
+  function clearDraft() {
+    try { localStorage.removeItem(DRAFT_KEY); } catch (e) { /* 消せなくても困らない */ }
+  }
+
+  function wasWelcomed() { return !!(safeGet(WELCOMED_KEY) || getNickname()); }
+  function setWelcomed() { safeSet(WELCOMED_KEY, '1'); }
 
   function shareUrl(roomId) {
     return location.origin + location.pathname + '#room=' + encodeURIComponent(roomId);
@@ -69,11 +115,7 @@
   }
 
   function loadViewState() {
-    try {
-      return JSON.parse(safeGet(VIEW_KEY) || '{}');
-    } catch (e) {
-      return {};
-    }
+    return readJson(VIEW_KEY, {});
   }
 
   function saveViewState(state) {
@@ -82,11 +124,7 @@
 
   // 自動入力の接続先と合言葉。端末内にだけ置き、共有データには載せない。
   function getExtractConfig() {
-    try {
-      return JSON.parse(safeGet(EXTRACT_KEY) || '{}');
-    } catch (e) {
-      return {};
-    }
+    return readJson(EXTRACT_KEY, {});
   }
 
   function setExtractConfig(config) {
@@ -97,6 +135,14 @@
     getExtractConfig: getExtractConfig,
     setExtractConfig: setExtractConfig,
     resolveRoomId: resolveRoomId,
+    roomFromHash: roomFromHash,
+    listRooms: listRooms,
+    rememberRoom: rememberRoom,
+    loadDraft: loadDraft,
+    saveDraft: saveDraft,
+    clearDraft: clearDraft,
+    wasWelcomed: wasWelcomed,
+    setWelcomed: setWelcomed,
     newRoomId: newRoomId,
     shareUrl: shareUrl,
     syncHash: syncHash,

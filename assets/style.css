@@ -41,6 +41,7 @@ html, body {
 }
 
 button, input, select, textarea { font: inherit; color: inherit; }
+a { color: var(--accent); }
 
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
@@ -162,10 +163,27 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .toast {
   position: fixed; z-index: 900; left: 50%; transform: translateX(-50%);
   top: calc(var(--topbar-h) + 12px);
-  max-width: 90vw; padding: 8px 14px;
+  width: max-content; max-width: 90vw; padding: 8px 14px;
   background: rgba(27, 31, 36, .92); color: #fff;
   border-radius: 16px; font-size: 13px;
 }
+
+.toast button {
+  margin-left: 12px; padding: 4px 10px;
+  background: #fff; color: var(--fg);
+  border: 0; border-radius: 12px; font-size: 13px; cursor: pointer;
+}
+
+/* 圏外・送信待ち。押せるものでも、足りないデータでもないので無彩色にする。 */
+.sync-pill {
+  position: fixed; z-index: 480; left: 10px; right: 10px;
+  top: calc(env(safe-area-inset-top, 0px) + var(--topbar-h));
+  width: fit-content; max-width: calc(100vw - 20px);
+  margin: 0 auto; padding: 5px 12px;
+  background: #4a5059; color: #fff;
+  border-radius: 12px; font-size: 12px;
+}
+.sync-pill:not([hidden]) + .toast { top: calc(var(--topbar-h) + 44px); }
 
 /* ---------- 位置ピッカー ---------- */
 .picker-bar {
@@ -290,7 +308,11 @@ body.is-picking .topbar { display: none; }
 .comment { padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13.5px; }
 .comment__meta { font-size: 11.5px; color: var(--muted); margin-bottom: 2px; }
 .comment-form { display: flex; gap: 8px; margin-top: 10px; }
-.comment-form input { flex: 1; }
+.comment-form input { flex: 1; min-width: 0; }
+.comment-form input, #nickname-input {
+  padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: #fff;
+}
+#nickname-input { flex: 1; min-width: 0; }
 
 .detail__actions { display: flex; gap: 10px; margin: 14px 0 8px; }
 .detail__actions .btn { flex: 1; }
@@ -304,6 +326,9 @@ body.is-picking .topbar { display: none; }
 }
 .panel--center { align-items: center; justify-content: center; padding: 24px; }
 .panel--sheet { top: auto; height: auto; max-height: 90dvh; border-radius: var(--sheet-radius) var(--sheet-radius) 0 0; }
+
+/* メニューの上に重なるので、後ろを暗くして手前の画面だと分かるようにする */
+#import-panel { box-shadow: 0 0 0 100vmax rgba(0, 0, 0, .4); }
 
 .panel__bar {
   flex: none; height: 52px;
@@ -378,8 +403,34 @@ body.is-picking .topbar { display: none; }
   list-style: none; margin: 0; padding: 0;
   border: 1px solid var(--line); border-radius: 10px; overflow: hidden;
 }
-.suggest li { padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 13px; cursor: pointer; }
+.suggest li { border-bottom: 1px solid var(--line); }
+.suggest button {
+  width: 100%; padding: 12px; text-align: left;
+  background: #fff; border: 0; font-size: 13px; cursor: pointer;
+}
 .suggest li:last-child { border-bottom: 0; }
+
+.draft-note {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 12px; background: #f5f7fa; border-radius: 10px; font-size: 13px;
+}
+.draft-note .btn { flex: none; }
+
+.rooms { display: flex; flex-direction: column; gap: 8px; }
+.rooms button { text-align: left; }
+.rooms small { display: block; color: var(--muted); }
+
+/* 内見の現地で片手で切り替えられるよう、4つを横一列に収める */
+.detail__status { margin: 0 0 12px; flex-wrap: nowrap; }
+.detail__status button { flex: 1; padding: 9px 4px; white-space: nowrap; }
+
+button:focus-visible, a:focus-visible, .card:focus-visible {
+  outline: 3px solid var(--accent); outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+}
 
 .seg { display: flex; gap: 6px; flex-wrap: wrap; }
 .seg button, .chip {
@@ -421,6 +472,7 @@ body.is-picking .topbar { display: none; }
   .sheet__handle { display: none; }
   .sheet__scroll { padding-top: calc(var(--topbar-h) + 12px); }
   .topbar { left: 400px; }
+  .sync-pill { left: 410px; max-width: calc(100vw - 420px); }
   .fab { bottom: 24px; }
   .leaflet-bottom.leaflet-right { margin-bottom: 88px; }
   .panel:not(.panel--center) { left: auto; width: 460px; border-left: 1px solid var(--line); }

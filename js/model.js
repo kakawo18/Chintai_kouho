@@ -132,6 +132,53 @@
     return typeof value === 'string' ? value.trim() : '';
   }
 
+  // 入力欄の文字を数にする。空なら null、数として読めなければ NaN を返す。
+  // 「85,000」「８５０００」「8.5万」「12年」のような書き方をそのまま受け取る。
+  // NaN と null を分けるのは、読めなかった入力を「未入力」として黙って消さないため。
+  function parseNumber(text) {
+    var s = String(text === null || text === undefined ? '' : text)
+      .normalize('NFKC').replace(/[\s,]/g, '');
+    if (!s) return null;
+    if (/^(なし|無し|無)$/.test(s)) return 0;
+
+    var man = s.match(/^[¥\\]?(\d+(?:\.\d+)?)万(\d+)?円?$/);
+    if (man) return Math.round(Number(man[1]) * 10000) + Number(man[2] || 0);
+
+    var plain = s.match(/^(?:[¥\\]|築|徒歩)?(-?\d+(?:\.\d+)?)(?:円|[ヶケかカヵ]月|年|分|階|m2|平米)?$/);
+    return plain ? Number(plain[1]) : NaN;
+  }
+
+  // 築年数の欄には「12」のほかに「2008」と西暦を書く人もいる。
+  // そのまま年数として扱うと築2008年になるため、1900以上は西暦とみなす。
+  function parseBuiltYear(text) {
+    var n = parseNumber(text);
+    if (n === null || isNaN(n)) return n;
+    var year = n >= 1900 ? n : ageToBuiltYear(n);
+    var now = new Date().getFullYear();
+    return Math.floor(year) === year && year >= 1800 && year <= now + 3 ? year : NaN;
+  }
+
+  // 同じ物件ページかどうかを見分けるための形に揃える。
+  // 計測用の付加情報や末尾の / だけが違う URL を、同じものとして扱う。
+  function canonicalUrl(value) {
+    var u;
+    try { u = new URL(str(value)); } catch (e) { return ''; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    var params = u.search.replace(/^\?/, '').split('&').filter(function (kv) {
+      return kv && !/^(utm_[^=]*|gclid|yclid|fbclid|_ga|_gl)(=|$)/i.test(kv);
+    }).sort();
+    return u.hostname.replace(/^www\./, '') + u.pathname.replace(/\/+$/, '') +
+      (params.length ? '?' + params.join('&') : '');
+  }
+
+  function findByUrl(properties, url, exceptId) {
+    var key = canonicalUrl(url);
+    if (!key) return null;
+    return properties.filter(function (p) {
+      return p.id !== exceptId && canonicalUrl(p.url) === key;
+    })[0] || null;
+  }
+
   // Firestore から読んだ生データを、画面が前提にできる形に整える
   function normalize(id, raw) {
     var d = raw || {};
@@ -267,6 +314,7 @@
     keyword: '',
     maxRent: null,
     layouts: [],
+    structures: [],
     minRating: 0,
     ratingWho: 'any', // 'any' | 'mine' | 'theirs'
     statuses: ['interested', 'scheduled', 'visited'], // 「候補外」は既定で隠す
@@ -287,6 +335,8 @@
       }
 
       if (f.layouts.length && f.layouts.indexOf(p.layout) === -1) return false;
+
+      if (f.structures.length && f.structures.indexOf(p.structure) === -1) return false;
 
       if (f.minRating > 0) {
         var r;
@@ -364,7 +414,11 @@
     var data = JSON.parse(text);
     var list = data && Array.isArray(data.properties) ? data.properties : null;
     if (!list) throw new Error('物件データが見つかりませんでした');
-    return list.map(function (raw) { return normalize(raw.id || null, raw); });
+    return list.map(function (raw) {
+      // ID は保存先のパスになるので、使えない文字を含むものは新しく振り直す
+      var id = raw && typeof raw.id === 'string' && /^[\w-]{1,128}$/.test(raw.id) ? raw.id : null;
+      return normalize(id, raw);
+    });
   }
 
   Chintai.model = {
@@ -382,10 +436,13 @@
     structureShort: structureShort,
     normalize: normalize,
     num: num,
+    parseNumber: parseNumber,
+    parseBuiltYear: parseBuiltYear,
+    findByUrl: findByUrl,
+    canonicalUrl: canonicalUrl,
     monthlyTotal: monthlyTotal,
     initialCost: initialCost,
     buildingAge: buildingAge,
-    ageToBuiltYear: ageToBuiltYear,
     builtYearToAge: builtYearToAge,
     isLocationApprox: isLocationApprox,
     approxRadius: approxRadius,

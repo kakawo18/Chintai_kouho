@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#2f6fd0">
 <title>物件メモ</title>
+<link rel="preconnect" href="https://firestore.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://identitytoolkit.googleapis.com" crossorigin>
+<link rel="preconnect" href="https://tile.openstreetmap.org">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="assets/icon-192.png">
 <link rel="apple-touch-icon" href="assets/icon-192.png">
@@ -38,7 +41,10 @@
 
 <button id="btn-add" class="fab" type="button" aria-label="物件を追加">＋</button>
 
-<div id="status-toast" class="toast" hidden></div>
+<!-- 圏外と送信待ち。保存できているのか分からない状態を作らない -->
+<div id="sync-pill" class="sync-pill" role="status" hidden></div>
+
+<div id="status-toast" class="toast" role="status" hidden></div>
 
 <!-- ボトムシート：地図を背景に保ったまま一覧と詳細を出す -->
 <section id="sheet" class="sheet sheet--peek" aria-label="物件一覧">
@@ -49,7 +55,7 @@
   <div class="sheet__scroll" id="sheet-scroll">
     <div id="list-view">
       <div class="list-toolbar">
-        <span id="list-count" class="list-toolbar__count">0件</span>
+        <span id="list-count" class="list-toolbar__count">読み込み中…</span>
         <!-- 位置が未確定の物件をまとめて片付けるための入口 -->
         <button id="approx-filter" class="flag-pill" type="button" hidden></button>
         <label class="list-toolbar__sort">
@@ -73,6 +79,10 @@
     <button id="form-save" class="btn btn--primary btn--sm" type="button">保存</button>
   </header>
   <form id="form" class="panel__body" autocomplete="off">
+    <div id="draft-note" class="draft-note" hidden>
+      <span>書きかけの内容を復元しました</span>
+      <button id="draft-discard" class="btn btn--ghost btn--sm" type="button">消して最初から</button>
+    </div>
     <div id="autofill" class="autofill" hidden>
       <p class="autofill__title">URL か物件情報から自動入力</p>
       <textarea id="autofill-input" rows="2"
@@ -221,6 +231,10 @@
       <div id="f-layouts" class="chips"></div>
     </div>
     <div class="field">
+      <span class="field__label">構造</span>
+      <div id="f-structures" class="chips"></div>
+    </div>
+    <div class="field">
       <span class="field__label">ステータス</span>
       <div id="f-statuses" class="chips"></div>
     </div>
@@ -251,6 +265,12 @@
         <button id="btn-copy" class="btn btn--primary btn--sm" type="button">URLをコピー</button>
         <button id="btn-share" class="btn btn--ghost btn--sm" type="button" hidden>送る</button>
       </div>
+    </div>
+
+    <!-- 共有URLを開いて別のリストに移ったあと、元のリストへ戻るための入口 -->
+    <div id="rooms-block" class="menu-block" hidden>
+      <p class="menu-block__title">この端末で開いたほかのリスト</p>
+      <div id="rooms-list" class="rooms"></div>
     </div>
 
     <div class="menu-block">
@@ -285,6 +305,7 @@
 
     <div class="menu-block">
       <p class="menu-block__title">バックアップ</p>
+      <p class="menu-block__desc">物件と★を書き出します。コメントは含まれません。</p>
       <div class="row">
         <button id="btn-export" class="btn btn--ghost btn--sm" type="button">JSONで書き出し</button>
         <button id="btn-import" class="btn btn--ghost btn--sm" type="button">読み込み</button>
@@ -303,6 +324,21 @@
         <button id="btn-refresh-app" class="btn btn--ghost btn--sm" type="button">最新版に更新</button>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- 読み込み方の選択。「キャンセルで置き換え」のような紛らわしい確認にしない -->
+<div id="import-panel" class="panel panel--sheet" hidden>
+  <header class="panel__bar">
+    <button id="import-cancel" class="panel__back" type="button">やめる</button>
+    <h2 id="import-title" class="panel__title">読み込み</h2>
+    <span class="panel__spacer"></span>
+  </header>
+  <div class="panel__body">
+    <button id="import-merge" class="btn btn--primary btn--block" type="button">今のリストに追加する</button>
+    <p class="hint">同じ物件は、ファイルのほうが新しいときだけ書き換えます。</p>
+    <button id="import-replace" class="btn btn--danger btn--block" type="button">ファイルの内容に置き換える</button>
+    <p class="hint">ファイルに無い物件は消えます。その前に、今のリストを自動で書き出します。</p>
   </div>
 </div>
 
@@ -330,12 +366,14 @@
 <script src="vendor/firebase/firebase-app-compat.js"></script>
 <script src="vendor/firebase/firebase-auth-compat.js"></script>
 <script src="vendor/firebase/firebase-firestore-compat.js"></script>
+<script src="js/version.js"></script>
 <script src="js/firebase-config.js"></script>
 <script src="js/model.js"></script>
 <script src="js/session.js"></script>
 <script src="js/db.js"></script>
 <script src="js/geo.js"></script>
 <script src="js/extract.js"></script>
+<script src="js/nav.js"></script>
 <script src="js/map.js"></script>
 <script src="js/ui.js"></script>
 <script src="js/form.js"></script>
