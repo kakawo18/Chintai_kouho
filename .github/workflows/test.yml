@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +23,7 @@ jobs:
         run: node --test test/unit/*.test.cjs
       - name: 画面の確認に使う道具
         run: |
-          npm install --no-save --no-package-lock playwright@1.56.0 firebase-tools@14
+          npm install --no-save --no-package-lock playwright@1.63.0 firebase-tools@14
           npx playwright install --with-deps chromium
       - name: 画面の確認
         run: npx firebase emulators:exec --only firestore,auth --project chintai-fecf9 "node test/run.cjs"
