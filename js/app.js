@@ -368,9 +368,11 @@
     var conf = Chintai.session.getExtractConfig();
     $('extract-endpoint').value = conf.endpoint || '';
     $('extract-passphrase').value = conf.passphrase || '';
-    $('extract-state').textContent = (conf.endpoint && conf.passphrase)
-      ? '設定済み。物件の追加画面で使えます'
-      : '未設定（手入力のみ）';
+    $('extract-state').textContent = !(conf.endpoint && conf.passphrase)
+      ? '未設定（手入力のみ）'
+      : conf.passphrase.length < 12
+        ? '設定済み。ただし合言葉が短く、当てられるおそれがあります。12文字以上に変えるのがおすすめです'
+        : '設定済み。物件の追加画面で使えます';
   }
 
   function renderRooms() {

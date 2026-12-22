@@ -6,7 +6,7 @@ const path = require('path');
 const { chromium } = require('playwright');
 
 const ROOT = process.env.APP_ROOT || path.resolve(__dirname, '../..');
-const WORKER = 'https://fake-worker.example.com/extract';
+const WORKER = 'https://fake-worker.example.workers.dev/extract';
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.png': 'image/png',
@@ -15,6 +15,12 @@ const TYPES = {
 const PIXEL = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==', 'base64');
 
+// 公開する CSP はエミュレータへの接続を許していない。テストの間だけ接続先に足し、
+// ほかの制限は公開時と同じまま動かす。
+function allowEmulator(html) {
+  return html.replace("connect-src 'self'", "connect-src 'self' http://127.0.0.1:9099 http://127.0.0.1:8080");
+}
+
 function handler(req, res) {
   const name = decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html');
   const file = path.join(ROOT, name);
@@ -22,6 +28,7 @@ function handler(req, res) {
     res.writeHead(404); res.end(); return;
   }
   res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  if (name.endsWith('/index.html')) { res.end(allowEmulator(fs.readFileSync(file, 'utf8'))); return; }
   fs.createReadStream(file).pipe(res);
 }
 
@@ -40,9 +47,10 @@ async function run(name, body) {
   const browser = await chromium.launch();
   const results = [];
   const errors = [];
+  const blocked = [];
 
   const t = {
-    base, browser, WORKER,
+    base, browser, WORKER, blocked,
     room: name + '-' + Date.now() + '-' + Math.floor(Math.random() * 1e6),
     check(label, ok, extra) {
       results.push(!!ok);
@@ -79,6 +87,7 @@ async function run(name, body) {
         const page = await ctx.newPage();
         page.setDefaultTimeout(7000);
         page.on('pageerror', e => errors.push(e.message));
+        page.on('console', m => { if (/Content Security Policy/.test(m.text())) blocked.push(m.text()); });
         await page.goto(t.url(room, query));
         return page;
       };
@@ -88,6 +97,7 @@ async function run(name, body) {
 
   try { await body(t); } catch (e) { t.check('テストが途中で止まった', false, e.stack); }
   t.check('画面でエラーが起きていない', errors.length === 0, errors.join(' / '));
+  t.check('CSP が必要な通信や表示を止めていない', blocked.length === 0, blocked[0]);
   await browser.close();
   server.close();
   const bad = results.filter(r => !r).length;
