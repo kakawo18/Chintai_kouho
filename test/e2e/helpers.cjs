@@ -48,6 +48,7 @@ async function run(name, body) {
   const results = [];
   const errors = [];
   const blocked = [];
+  const pages = [];
 
   const t = {
     base, browser, WORKER, blocked,
@@ -58,7 +59,11 @@ async function run(name, body) {
     },
     // ひとつの確認が途中で止まっても、残りの確認は続ける
     async step(label, fn) {
-      try { await fn(); } catch (e) { t.check(label + '（途中で停止）', false, String(e.message).split('\n')[0]); }
+      try { await fn(); } catch (e) {
+        const at = String(e.stack).match(/e2e\/(?!helpers)[\w.]+:\d+/);
+        t.check(label + '（途中で停止）', false, String(e.message).split('\n')[0] + (at ? ' ' + at[0] : ''));
+        for (const page of pages) console.log('      画面: ' + await describe(page));
+      }
     },
     url(room, query) { return `${base}/index.html?emulator=1${query || ''}#room=${room || t.room}`; },
     async user(nickname, opts) {
@@ -86,6 +91,7 @@ async function run(name, body) {
       u.open = async (room, query) => {
         const page = await ctx.newPage();
         page.setDefaultTimeout(7000);
+        pages.push(page);
         page.on('pageerror', e => errors.push(e.message));
         page.on('console', m => { if (/Content Security Policy/.test(m.text())) blocked.push(m.text()); });
         await page.goto(t.url(room, query));
@@ -103,6 +109,20 @@ async function run(name, body) {
   const bad = results.filter(r => !r).length;
   console.log(`\n${name}: ${results.length - bad}/${results.length} passed`);
   process.exit(bad ? 1 : 0);
+}
+
+// 止まったときに、画面が何を出していたかを残す。手元で再現しない失敗を調べるため。
+function describe(page) {
+  if (page.isClosed()) return '閉じている';
+  return Promise.race([sleep(2000).then(() => '応答なし'), page.evaluate(() => {
+    const text = q => { const e = document.querySelector(q); return e ? e.textContent.replace(/\s+/g, ' ').trim().slice(0, 80) : null; };
+    const value = q => { const e = document.querySelector(q); return e ? e.value : null; };
+    return JSON.stringify({
+      cards: Array.from(document.querySelectorAll('.card__title, .card')).slice(0, 5).map(c => c.textContent.trim().slice(0, 12)),
+      detail: text('.detail__title'), stars: text('.stars-row'), comments: text('#comment-list'),
+      typing: value('#comment-input'), toast: text('#status-toast'), sync: text('#sync-pill')
+    });
+  }).catch(e => String(e.message).split('\n')[0])]);
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
