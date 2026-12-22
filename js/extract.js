@@ -5,6 +5,9 @@
 
   var M = Chintai.model;
 
+  // 応答が無いまま「読み取っています…」で止まり続けないようにする
+  var TIMEOUT_MS = 90000;
+
   var ADDRESS_LEVELS = ['banchi', 'chome', 'town', 'city'];
 
   // 「1-2-3」「1番2号」のような番地の並びが実際にあるか。
@@ -41,10 +44,18 @@
     var body = { passphrase: conf.passphrase };
     if (isUrl(value)) body.url = value; else body.text = value;
 
+    var abort = new AbortController();
+    var timer = setTimeout(function () { abort.abort(); }, TIMEOUT_MS);
+
     return fetch(conf.endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: abort.signal
+    }).catch(function () {
+      throw new Error(abort.signal.aborted
+        ? '時間内に読み取れませんでした。もう一度試すか、ページの文字をコピーして貼ってください'
+        : '中継サーバーに繋がりませんでした。通信状況を確認してください');
     }).then(function (res) {
       if (res.status === 401) throw new Error('合言葉が違います。設定を見直してください');
       if (!res.ok) throw new Error('中継サーバーに接続できませんでした (' + res.status + ')');
@@ -52,7 +63,7 @@
     }).then(function (data) {
       if (data.error) throw new Error(messageFor(data.error, data.status, data.detail));
       return normalize(data.property || {}, isUrl(value) ? value : '');
-    });
+    }).finally(function () { clearTimeout(timer); });
   }
 
   function messageFor(code, status, detail) {
@@ -93,6 +104,8 @@
       keyMoneyMonths: num(raw.keyMoneyMonths),
       layout: str(raw.layout),
       areaSqm: num(raw.areaSqm),
+      // ページの書き方（RC造・鉄筋コン・木造アパート…）を選択肢の言い方に寄せる
+      structure: M.normalizeStructure(str(raw.structure)),
       builtYear: int(raw.builtYear),
       floor: int(raw.floor),
       line: str(raw.line),

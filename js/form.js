@@ -12,6 +12,30 @@
   var status = 'interested';
   var searchTimer = null;
   var OTHER_LINE = '__other__';
+  var OTHER_STRUCTURE = '__other__';
+
+  // 開くたび・閉じるたびに変わる番号。時間のかかる処理（読み取り・住所検索）は
+  // 始めたときの番号を覚えておき、返ってきたときに変わっていたら結果を捨てる。
+  // これが無いと、閉じて別の物件を開いたところへ前の物件の内容が入ってしまう。
+  var formSeq = 0;
+  var searchSeq = 0;
+
+  var opened = null;      // 開いた時点の画面の状態。書きかけかどうかの判定に使う
+  var baseline = null;    // 開いた時点の保存内容。変えた項目だけを送るために使う
+  var draftTimer = null;
+
+  // 数字の欄。label は読めなかったときの案内に使う。
+  var NUMBER_FIELDS = [
+    { name: 'rent', label: '家賃', yen: true },
+    { name: 'adminFee', label: '管理費' },
+    { name: 'depositMonths', label: '敷金' },
+    { name: 'keyMoneyMonths', label: '礼金' },
+    { name: 'areaSqm', label: '面積' },
+    { name: 'floor', label: '階', negative: true },
+    { name: 'walkMin', label: '駅から徒歩' },
+    { name: 'commuteMin', label: '通勤時間' }
+  ];
+  var TEXT_FIELDS = ['name', 'address', 'layout', 'station', 'commuteNote', 'url', 'memo', 'imageUrls'];
 
   function $(id) { return document.getElementById(id); }
   function form() { return $('form'); }
@@ -31,6 +55,13 @@
       syncLineOther();
       if (!$('line-other').hidden) $('line-other').focus();
     });
+
+    buildStructureSelect();
+    $('structure-select').addEventListener('change', function () {
+      syncStructureOther();
+      if (!$('structure-other').hidden) $('structure-other').focus();
+    });
+
     form().buildingAge.addEventListener('input', syncBuiltYearHint);
 
     var seg = $('status-seg');
@@ -46,7 +77,8 @@
       seg.appendChild(b);
     });
 
-    $('form-cancel').addEventListener('click', close);
+    $('form-cancel').addEventListener('click', requestClose);
+    $('draft-discard').addEventListener('click', discardDraft);
     $('form-save').addEventListener('click', save);
     $('form-delete').addEventListener('click', remove);
     $('btn-pick-on-map').addEventListener('click', startPicking);
@@ -58,6 +90,19 @@
       Chintai.ui.toast('位置を確定しました');
     });
 
+    // 入力のたびに少し待って書きかけを残す。物件サイトを見に行っている間に
+    // アプリが端末に閉じられても、続きから書けるようにするため。
+    ['input', 'change', 'click'].forEach(function (type) {
+      form().addEventListener(type, function () {
+        clearTimeout(draftTimer);
+        draftTimer = setTimeout(keepDraft, 400);
+      });
+    });
+    window.addEventListener('pagehide', keepDraft);
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden') keepDraft();
+    });
+
     $('address-input').addEventListener('input', onAddressInput);
     $('autofill-run').addEventListener('click', runAutofill);
 
@@ -66,7 +111,10 @@
     });
   }
 
-  function open(property) {
+  // sharedText は他のアプリの「共有」から受け取った URL や文字
+  function open(property, sharedText) {
+    formSeq++;
+    searchSeq++;
     current = property || null;
     var f = form();
     f.reset();
@@ -75,7 +123,9 @@
 
     // 自動入力は中継サーバーを設定した人にだけ出す
     $('autofill').hidden = !Chintai.extract.isConfigured();
-    $('autofill-input').value = '';
+    $('autofill-input').value = sharedText || '';
+    $('autofill-run').disabled = false;
+    $('draft-note').hidden = true;
     setAutofillStatus('');
 
     if (current) {
@@ -93,6 +143,7 @@
       var age = M.builtYearToAge(current.builtYear);
       f.buildingAge.value = age === null ? '' : String(age);
       setLine(current.line);
+      setStructure(current.structure);
       f.imageUrls.value = current.imageUrls.join('\n');
       position = { lat: current.lat, lng: current.lng };
       addressLevel = current.addressLevel;
@@ -108,14 +159,97 @@
       status = 'interested';
       rating = 0;
       setLine('');
+      setStructure('');
     }
 
+    syncAll();
+    opened = snapshot();
+    baseline = current ? collect().data : null;
+
+    var restored = !current && restoreDraft(sharedText);
+    Chintai.ui.openPanel('form-panel');
+    $('form').scrollTop = 0;
+
+    // 中継サーバーを使わない人には読み取り欄が出ない。共有された URL は URL 欄へ入れる。
+    if (sharedText && !restored && !Chintai.extract.isConfigured()) {
+      form()[Chintai.extract.isUrl(sharedText) ? 'url' : 'memo'].value = sharedText;
+    }
+  }
+
+  function syncAll() {
     syncBuiltYearHint();
     syncStatus();
     syncPosition();
     updateCostPreview();
     Chintai.ui.renderRatingInput($('form-rating'), rating, onRatingPick);
-    Chintai.ui.openPanel('form-panel');
+  }
+
+  /* ---------- 書きかけ ---------- */
+
+  // 画面に入っているものを、そのままの文字で写し取る
+  function snapshot() {
+    var f = form();
+    var fields = { buildingAge: f.buildingAge.value };
+    TEXT_FIELDS.concat(NUMBER_FIELDS.map(function (n) { return n.name; }))
+      .forEach(function (k) { fields[k] = f[k].value; });
+    return {
+      fields: fields,
+      line: currentLineValue(),
+      structure: currentStructureValue(),
+      position: position,
+      addressLevel: addressLevel,
+      locationFixed: locationFixed,
+      status: status,
+      rating: rating
+    };
+  }
+
+  function restore(snap) {
+    var f = form();
+    Object.keys(snap.fields || {}).forEach(function (k) {
+      if (f[k]) f[k].value = snap.fields[k];
+    });
+    setLine(snap.line || '');
+    setStructure(snap.structure || '');
+    position = snap.position || { lat: null, lng: null };
+    addressLevel = snap.addressLevel || '';
+    locationFixed = snap.locationFixed !== false;
+    status = snap.status || 'interested';
+    rating = snap.rating || 0;
+    syncAll();
+  }
+
+  function isDirty() {
+    return !!opened && JSON.stringify(snapshot()) !== JSON.stringify(opened);
+  }
+
+  function isOpen() { return opened !== null; }
+
+  // 残すのは新規登録だけ。編集は元の内容がデータベースにあるため対象にしない。
+  function keepDraft() {
+    clearTimeout(draftTimer);
+    if (!isOpen() || current) return;
+    if (isDirty()) handlers.saveDraft(snapshot());
+    else handlers.clearDraft();
+  }
+
+  function restoreDraft(sharedText) {
+    var draft = handlers.loadDraft();
+    if (!draft) return false;
+    var name = (draft.fields && draft.fields.name) || '名前なし';
+    if (sharedText && confirm('書きかけの物件「' + name + '」があります。\n' +
+        '破棄して、共有された物件を新しく追加しますか？')) {
+      handlers.clearDraft();
+      return false;
+    }
+    restore(draft);
+    $('draft-note').hidden = false;
+    return true;
+  }
+
+  function discardDraft() {
+    handlers.clearDraft();
+    open(null);
   }
 
   // 押すたびに再描画して、選び直しと取り消しの両方を反映する
@@ -125,8 +259,26 @@
   }
 
   function close() {
-    Chintai.ui.closePanel('form-panel');
+    clearTimeout(draftTimer);
+    formSeq++;
+    searchSeq++;
+    opened = null;
+    baseline = null;
     current = null;
+    Chintai.ui.closePanel('form-panel');
+  }
+
+  // 「閉じる」や戻る操作で閉じるとき。書いたものを黙って捨てない。
+  function requestClose() {
+    if (isDirty()) {
+      if (current) {
+        if (!confirm('変更を保存せずに閉じますか？')) return;
+      } else {
+        keepDraft();
+        Chintai.ui.toast('書きかけを残しました。＋から続きを書けます');
+      }
+    }
+    close();
   }
 
   // 路線は事業者ごとにまとめた選択式。載っていない路線のために「その他」で自由入力へ逃がす。
@@ -174,13 +326,62 @@
     $('line-other').hidden = $('line-select').value !== OTHER_LINE;
   }
 
+  // 構造も路線と同じつくり。よくある5つを選択式にして、
+  // ALC造のような珍しいものは「その他」で書けるようにしておく。
+  function buildStructureSelect() {
+    var sel = $('structure-select');
+    sel.innerHTML = '';
+
+    var blank = document.createElement('option');
+    blank.value = '';
+    blank.textContent = '（未選択）';
+    sel.appendChild(blank);
+
+    M.STRUCTURES.forEach(function (s) {
+      var opt = document.createElement('option');
+      opt.value = s.key;
+      opt.textContent = s.key;
+      sel.appendChild(opt);
+    });
+
+    var other = document.createElement('option');
+    other.value = OTHER_STRUCTURE;
+    other.textContent = 'その他（自由入力）';
+    sel.appendChild(other);
+  }
+
+  // 「RC造」のような表記で保存されていても選択肢に合わせて表示する。
+  // それでも当てはまらないものは「その他」に入れて元の文字列を残す。
+  function setStructure(value) {
+    var sel = $('structure-select');
+    var known = M.normalizeStructure(value);
+    var listed = M.STRUCTURES.some(function (s) { return s.key === known; });
+    if (known && !listed) {
+      sel.value = OTHER_STRUCTURE;
+      $('structure-other').value = known;
+    } else {
+      sel.value = known;
+      $('structure-other').value = '';
+    }
+    syncStructureOther();
+  }
+
+  function syncStructureOther() {
+    $('structure-other').hidden = $('structure-select').value !== OTHER_STRUCTURE;
+  }
+
+  function currentStructureValue() {
+    var sel = $('structure-select');
+    return sel.value === OTHER_STRUCTURE ? $('structure-other').value.trim() : sel.value;
+  }
+
   // 入力された築年数が西暦の何年にあたるかをその場に出し、取り違えに気づけるようにする
   function syncBuiltYearHint() {
-    var age = M.num(form().buildingAge.value);
-    var year = M.ageToBuiltYear(age);
+    var year = M.parseBuiltYear(form().buildingAge.value);
     var hint = $('built-year-hint');
-    hint.textContent = year === null ? '' : year + '年築';
-    hint.hidden = year === null;
+    var known = year !== null && !isNaN(year);
+    hint.textContent = known ? year + '年築' : '';
+    hint.hidden = !known;
   }
 
   function syncStatus() {
@@ -216,12 +417,10 @@
   // 敷金・礼金はヶ月で入力してもらい、家賃から円に換算してその場に出す
   function updateCostPreview() {
     var f = form();
-    var draft = {
-      rent: M.num(f.rent.value),
-      adminFee: M.num(f.adminFee.value),
-      depositMonths: M.num(f.depositMonths.value),
-      keyMoneyMonths: M.num(f.keyMoneyMonths.value)
-    };
+    var draft = {};
+    ['rent', 'adminFee', 'depositMonths', 'keyMoneyMonths'].forEach(function (k) {
+      draft[k] = M.num(M.parseNumber(f[k].value));   // 読めない入力は「—」にしておく
+    });
     var total = M.monthlyTotal(draft);
     var initial = M.initialCost(draft);
     $('cost-preview').textContent =
@@ -239,19 +438,26 @@
       return;
     }
 
+    // 同じ物件を二度読み取らない。料金もかかり、登録も重複する。
+    var dup = !current && Chintai.extract.isUrl(input) && handlers.findByUrl(input, null);
+    if (dup && !confirm('このURLは「' + dup.name + '」として登録済みです。それでも読み取りますか？')) return;
+
     var button = $('autofill-run');
+    var seq = formSeq;
     button.disabled = true;
     setAutofillStatus('読み取っています…');
 
     Chintai.extract.run(input).then(function (data) {
+      if (seq !== formSeq) return;   // 待っている間に閉じたか、別の物件を開いた
       var filled = applyExtracted(data);
       setAutofillStatus(filled.length
         ? filled.length + '項目を入れました（' + filled.join('、') + '）。内容を確認してください'
         : '読み取れる項目がありませんでした');
+      keepDraft();
     }).catch(function (err) {
-      setAutofillStatus(err.message);
+      if (seq === formSeq) setAutofillStatus(err.message);
     }).then(function () {
-      button.disabled = false;
+      if (seq === formSeq) button.disabled = false;
     });
   }
 
@@ -262,7 +468,7 @@
   var AUTOFILL_LABELS = {
     name: '物件名', address: '住所', rent: '家賃', adminFee: '管理費',
     depositMonths: '敷金', keyMoneyMonths: '礼金', layout: '間取り',
-    areaSqm: '面積', builtYear: '築年数', floor: '階', line: '路線',
+    areaSqm: '面積', structure: '構造', builtYear: '築年数', floor: '階', line: '路線',
     station: '最寄駅', walkMin: '徒歩分', imageUrls: '画像', memo: 'メモ', url: '物件URL'
   };
 
@@ -294,6 +500,11 @@
     if (data.line && !currentLineValue()) {
       setLine(data.line);
       filled.push(AUTOFILL_LABELS.line);
+    }
+
+    if (data.structure && !currentStructureValue()) {
+      setStructure(data.structure);
+      filled.push(AUTOFILL_LABELS.structure);
     }
 
     if (data.imageUrls.length && !f.imageUrls.value.trim()) {
@@ -343,8 +554,10 @@
 
   function runSearch(q, options) {
     var opts = options || {};
+    var seq = ++searchSeq;
     setGeoStatus('住所を検索しています…');
     Chintai.geo.search(q).then(function (items) {
+      if (seq !== searchSeq) return;   // 後から始めた検索や、手で置いた位置を優先する
       var box = $('address-results');
       box.innerHTML = '';
       if (!items.length) {
@@ -366,6 +579,7 @@
           locationFixed = (addressLevel === 'banchi' && opts.exact !== false);
           setGeoStatus('');
           syncPosition();
+          keepDraft();
           return;
         }
 
@@ -389,6 +603,7 @@
       setGeoStatus('');
       showCandidates(box, items);
     }).catch(function () {
+      if (seq !== searchSeq) return;
       $('address-results').hidden = true;
       setGeoStatus('住所検索に接続できませんでした。「地図で位置を指定」から置いてください。');
     });
@@ -399,15 +614,24 @@
     box.innerHTML = '';
     items.forEach(function (it) {
       var li = document.createElement('li');
-      li.textContent = it.label;
-      li.addEventListener('click', function () {
+      var button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = Chintai.geo.toJapanese(it.label);
+      button.addEventListener('click', function () {
+        searchSeq++;
         position = { lat: it.lat, lng: it.lng };
         locationFixed = true;
-        form().address.value = it.label;
+        // 市区町村から書いてあれば、書いた住所を残す。候補の表記には番地が無いことが多く、
+        // 上書きすると入力した番地が消えてしまう。
+        var address = form().address;
+        if (!Chintai.geo.addressParts(address.value).city) {
+          address.value = Chintai.geo.toJapanese(it.label);
+        }
         box.hidden = true;
         setGeoStatus('');
         syncPosition();
       });
+      li.appendChild(button);
       box.appendChild(li);
     });
     box.hidden = false;
@@ -421,18 +645,26 @@
       Chintai.ui.openPanel('form-panel');
       if (!picked) return;
 
+      var seq = ++searchSeq;
       position = picked;
       // 自分で置いた位置なので確定として扱う
       locationFixed = true;
       syncPosition();
+      setGeoStatus('');
+      keepDraft();
 
       // 住所が空のときだけ逆引きで埋める（入力済みの住所を勝手に上書きしない）
       if (!form().address.value.trim()) {
         setGeoStatus('住所を取得しています…');
         Chintai.geo.reverse(position.lat, position.lng).then(function (address) {
-          if (address && !form().address.value.trim()) form().address.value = address;
+          if (seq !== searchSeq) return;
+          if (address && !form().address.value.trim()) {
+            form().address.value = Chintai.geo.toJapanese(address);
+          }
           setGeoStatus('');
+          keepDraft();
         }).catch(function () {
+          if (seq !== searchSeq) return;
           setGeoStatus('住所は取得できませんでしたが、位置は設定されています。');
         });
       }
@@ -441,29 +673,22 @@
 
   /* ---------- 保存・削除 ---------- */
 
+  // 画面の内容を保存する形にする。数として読めない欄があれば problem に入れて返す。
   function collect() {
     var f = form();
-    return {
+    var problem = null;
+
+    var data = {
       name: f.name.value.trim(),
       address: f.address.value.trim(),
       addressLevel: addressLevel,
       locationFixed: locationFixed,
       lat: position.lat,
       lng: position.lng,
-      rent: M.num(f.rent.value),
-      adminFee: M.num(f.adminFee.value),
-      depositMonths: M.num(f.depositMonths.value),
-      keyMoneyMonths: M.num(f.keyMoneyMonths.value),
       layout: f.layout.value.trim(),
-      areaSqm: M.num(f.areaSqm.value),
-      builtYear: M.ageToBuiltYear(M.num(f.buildingAge.value)),
-      floor: M.num(f.floor.value),
-      line: $('line-select').value === OTHER_LINE
-        ? $('line-other').value.trim()
-        : $('line-select').value,
+      structure: M.normalizeStructure(currentStructureValue()),
+      line: currentLineValue(),
       station: f.station.value.trim(),
-      walkMin: M.num(f.walkMin.value),
-      commuteMin: M.num(f.commuteMin.value),
       commuteNote: f.commuteNote.value.trim(),
       imageUrls: f.imageUrls.value.split('\n').map(function (s) { return s.trim(); })
         .filter(function (s) { return !!s; }),
@@ -471,20 +696,74 @@
       memo: f.memo.value.trim(),
       status: status
     };
+
+    NUMBER_FIELDS.forEach(function (n) {
+      var value = M.parseNumber(f[n.name].value);
+      var bad = value !== null && (isNaN(value) || (value < 0 && !n.negative));
+      if (bad && !problem) {
+        problem = { field: n.name, text: n.label + 'を数字として読めませんでした。書き方を確認してください' };
+      }
+      // 「8.5」は 8.5万円のつもりで書かれている。8円の物件として保存しない。
+      if (n.yen && value > 0 && value < 1000 && !problem) {
+        problem = { field: n.name, text: n.label + 'は円で入れてください（例：85000 または 8.5万）' };
+      }
+      data[n.name] = bad ? null : value;
+    });
+
+    var year = M.parseBuiltYear(f.buildingAge.value);
+    if (year !== null && isNaN(year)) {
+      problem = problem || { field: 'buildingAge', text: '築年数は「12」か、西暦で「2008」のように入れてください' };
+      year = null;
+    }
+    data.builtYear = year;
+
+    return { data: data, problem: problem };
+  }
+
+  // 開いたときから変わった項目だけを取り出す。
+  // 全部を送ると、編集している間に相手が変えた別の項目まで元に戻してしまう。
+  function changedOnly(data) {
+    var patch = {};
+    Object.keys(data).forEach(function (k) {
+      if (JSON.stringify(data[k]) !== JSON.stringify(baseline[k])) patch[k] = data[k];
+    });
+    // 位置に関わる4つは組で意味を持つので、ひとつでも変わればまとめて送る
+    var place = ['lat', 'lng', 'locationFixed', 'addressLevel'];
+    if (place.some(function (k) { return k in patch; })) {
+      place.forEach(function (k) { patch[k] = data[k]; });
+    }
+    return patch;
   }
 
   function save() {
-    var data = collect();
+    var result = collect();
+    var data = result.data;
     if (!data.name) {
       Chintai.ui.toast('物件名を入力してください');
       form().name.focus();
+      return;
+    }
+    if (result.problem) {
+      Chintai.ui.toast(result.problem.text);
+      form()[result.problem.field].focus();
       return;
     }
     if (data.lat === null || data.lng === null) {
       Chintai.ui.toast('住所を選ぶか、地図で位置を指定してください');
       return;
     }
-    handlers.onSave(current ? current.id : null, data, rating);
+
+    if (!current) {
+      var dup = handlers.findByUrl(data.url, null);
+      if (dup && !confirm('同じURLの物件「' + dup.name + '」が登録済みです。それでも追加しますか？')) return;
+      handlers.onSave(null, data, rating, snapshot());
+    } else {
+      var patch = changedOnly(data);
+      var newRating = rating === opened.rating ? undefined : rating;
+      if (Object.keys(patch).length || newRating !== undefined) {
+        handlers.onSave(current.id, patch, newRating, snapshot());
+      }
+    }
     close();
   }
 
@@ -496,5 +775,5 @@
     close();
   }
 
-  Chintai.form = { init: init, open: open, close: close };
+  Chintai.form = { init: init, open: open, close: close, requestClose: requestClose };
 })(window.Chintai = window.Chintai || {});

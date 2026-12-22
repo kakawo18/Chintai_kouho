@@ -1,0 +1,124 @@
+// 画面を実際に動かすテストの共通部品。
+// Firestore と認証は本物のエミュレータ、外部サービス（地図タイル・住所検索・中継サーバー）は代替に差し替える。
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { chromium } = require('playwright');
+
+const ROOT = process.env.APP_ROOT || path.resolve(__dirname, '../..');
+const WORKER = 'https://fake-worker.example.com/extract';
+const TYPES = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json', '.json': 'application/json'
+};
+const PIXEL = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==', 'base64');
+
+function handler(req, res) {
+  const name = decodeURIComponent(req.url.split('?')[0]).replace(/\/$/, '/index.html');
+  const file = path.join(ROOT, name);
+  if (!file.startsWith(ROOT) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+    res.writeHead(404); res.end(); return;
+  }
+  res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-store' });
+  fs.createReadStream(file).pipe(res);
+}
+
+function serve() {
+  return new Promise(resolve => {
+    const server = http.createServer(handler);
+    server.listen(0, '127.0.0.1', () => resolve({ server, base: `http://127.0.0.1:${server.address().port}` }));
+  });
+}
+
+const YOKOHAMA = [{ display_name: '北幸, 西区, 横浜市, 神奈川県, 220-0004, 日本', lat: '35.4658', lon: '139.6222' }];
+
+// 一つのテストファイルの実行環境。check が一件でも落ちたら終了コード 1 にする。
+async function run(name, body) {
+  const { server, base } = await serve();
+  const browser = await chromium.launch();
+  const results = [];
+  const errors = [];
+
+  const t = {
+    base, browser, WORKER,
+    room: name + '-' + Date.now() + '-' + Math.floor(Math.random() * 1e6),
+    check(label, ok, extra) {
+      results.push(!!ok);
+      console.log((ok ? 'PASS  ' : 'FAIL  ') + label + (ok || extra === undefined ? '' : '  -> ' + extra));
+    },
+    // ひとつの確認が途中で止まっても、残りの確認は続ける
+    async step(label, fn) {
+      try { await fn(); } catch (e) { t.check(label + '（途中で停止）', false, String(e.message).split('\n')[0]); }
+    },
+    url(room, query) { return `${base}/index.html?emulator=1${query || ''}#room=${room || t.room}`; },
+    async user(nickname, opts) {
+      const o = Object.assign({ extract: true, viewport: { width: 390, height: 844 } }, opts);
+      const ctx = await browser.newContext({ viewport: o.viewport, acceptDownloads: true });
+      await ctx.addInitScript(([nick, conf]) => {
+        if (nick !== null && !localStorage.getItem('chintai_nickname')) localStorage.setItem('chintai_nickname', nick);
+        if (conf && !localStorage.getItem('chintai_extract_config')) {
+          localStorage.setItem('chintai_extract_config', JSON.stringify(conf));
+        }
+      }, [nickname, o.extract ? { endpoint: WORKER, passphrase: 'x' } : null]);
+      const u = { ctx, geo: YOKOHAMA, geoDelay: 0, property: {}, workerDelay: 0, workerCalls: 0 };
+      await ctx.route('**/tile.openstreetmap.org/**', r => r.fulfill({ body: PIXEL, contentType: 'image/png' }));
+      await ctx.route('**/nominatim.openstreetmap.org/**', async r => {
+        const items = typeof u.geo === 'function' ? u.geo(new URL(r.request().url())) : u.geo;
+        await sleep(u.geoDelay);
+        r.fulfill({ json: items }).catch(() => {});
+      });
+      await ctx.route(WORKER, async r => {
+        u.workerCalls++;
+        const property = Object.assign({}, u.property);
+        await sleep(u.workerDelay);
+        r.fulfill({ json: { property } }).catch(() => {});
+      });
+      u.open = async (room, query) => {
+        const page = await ctx.newPage();
+        page.setDefaultTimeout(7000);
+        page.on('pageerror', e => errors.push(e.message));
+        await page.goto(t.url(room, query));
+        return page;
+      };
+      return u;
+    }
+  };
+
+  try { await body(t); } catch (e) { t.check('テストが途中で止まった', false, e.stack); }
+  t.check('画面でエラーが起きていない', errors.length === 0, errors.join(' / '));
+  await browser.close();
+  server.close();
+  const bad = results.filter(r => !r).length;
+  console.log(`\n${name}: ${results.length - bad}/${results.length} passed`);
+  process.exit(bad ? 1 : 0);
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// 物件を直接データベースへ入れる（フォームを経由しない下準備用）
+function seed(page, props) {
+  return page.evaluate(async list => {
+    const ids = [];
+    for (const p of list) {
+      const data = Object.assign({ name: 'x', lat: 35.46, lng: 139.62, status: 'interested', ratings: {} }, p);
+      ids.push((await window.Chintai.db.addProperty(data)).id);
+    }
+    return ids;
+  }, props);
+}
+
+// 保存されている生の値を読む
+function stored(page, room, id) {
+  return page.evaluate(([r, i]) => firebase.firestore().collection('lists').doc(r)
+    .collection('properties').doc(i).get().then(d => (d.exists ? d.data() : null)), [room, id]);
+}
+
+const ready = page => page.waitForFunction(() => {
+  const c = window.Chintai;
+  return c && c.db.currentUid() && /^\d+件/.test(document.getElementById('list-count').textContent);
+});
+const cards = (page, n) => page.waitForFunction(k => document.querySelectorAll('.card').length === k, n);
+
+module.exports = { run, seed, stored, ready, cards, sleep, serve, handler, PIXEL, ROOT, WORKER };

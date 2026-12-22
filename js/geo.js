@@ -76,12 +76,15 @@
     var pref = (s.match(/^(.{2,3}?[都道府県])/) || [])[1] || '';
     var rest = pref ? s.slice(pref.length) : s;
 
+    // 先に出てくる「市・区・郡」までを市区町村とみなす。
+    // 市だけを先に探すと「新宿区市谷…」を「新宿区市」と読んでしまう。
     // 政令指定都市は「川崎市川崎区」のように市と区が続く
-    var city = (rest.match(/^(.+?[市郡])/) || [])[1] || (rest.match(/^(.+?区)/) || [])[1] || '';
+    var city = (rest.match(/^(.+?[市区郡])/) || [])[1] || '';
+    // 市の下は区だけを見る。「町田市原町田」の「原町」のような町名の一部を区と取り違えない。
     var ward = '';
-    if (city && /[市郡]$/.test(city)) {
-      ward = (rest.slice(city.length).match(/^(.+?[区町村])/) || [])[1] || '';
-    }
+    var under = rest.slice(city.length);
+    if (/市$/.test(city)) ward = (under.match(/^([^市町村\d]{1,4}区)/) || [])[1] || '';
+    if (/郡$/.test(city)) ward = (under.match(/^(.+?[町村])/) || [])[1] || '';
     return { pref: pref, city: city, ward: ward };
   }
 
@@ -122,7 +125,16 @@
     return coarse === String(address || '').replace(/\s+/g, '') ? '' : coarse;
   }
 
+  // 検索結果は「北幸, 西区, 横浜市, 神奈川県, 220-0004, 日本」と狭い順に並んでいる。
+  // 住所欄に入れるときは日本の書き方に直す。
+  function toJapanese(label) {
+    return String(label || '').split(',').map(function (s) { return s.trim(); })
+      .filter(function (s) { return s && s !== '日本' && !/^〒?\d{3}-?\d{4}$/.test(s); })
+      .reverse().join('');
+  }
+
   Chintai.geo = {
+    toJapanese: toJapanese,
     search: search,
     reverse: reverse,
     pickBest: pickBest,

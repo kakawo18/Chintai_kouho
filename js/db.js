@@ -57,12 +57,22 @@
   }
 
   // properties の購読。onSnapshot なので、同居人の追加・編集がそのまま流れてくる。
-  function subscribeProperties(onChange, onError) {
-    return propertiesRef().onSnapshot(function (snap) {
-      var list = snap.docs.map(function (doc) {
-        return Chintai.model.normalize(doc.id, doc.data());
+  // onChange は中身が変わったときだけ呼ぶ。onSync は送信待ちや圏外の状態が変わったときに呼ぶ。
+  function subscribeProperties(onChange, onError, onSync) {
+    var first = true;
+    return propertiesRef().onSnapshot({ includeMetadataChanges: true }, function (snap) {
+      if (first || snap.docChanges().length) {
+        first = false;
+        onChange(snap.docs.map(function (doc) {
+          // 送信前の日時は既定では null になり、追加した直後の物件が
+          // 「新しい順」の末尾に落ちてしまう。端末の時刻で仮に埋める。
+          return Chintai.model.normalize(doc.id, doc.data({ serverTimestamps: 'estimate' }));
+        }));
+      }
+      onSync({
+        fromCache: snap.metadata.fromCache,
+        pending: snap.docs.filter(function (d) { return d.metadata.hasPendingWrites; }).length
       });
-      onChange(list, snap.metadata.fromCache);
     }, onError);
   }
 
@@ -90,37 +100,48 @@
     }, { merge: true });
   }
 
-  function addProperty(data) {
+  function newPropertyId() {
+    return propertiesRef().doc().id;
+  }
+
+  function addProperty(data, id) {
     var payload = Object.assign({}, data, {
       createdBy: uid,
       updatedBy: uid,
       createdAt: serverTime(),
       updatedAt: serverTime()
     });
-    return propertiesRef().add(payload);
+    var ref = id ? propertiesRef().doc(id) : propertiesRef().doc();
+    return ref.set(payload).then(function () { return ref; });
   }
 
-  function updateProperty(id, data) {
-    var payload = Object.assign({}, data, {
+  // 渡された項目だけを書き換える。触っていない項目は相手の変更がそのまま残る。
+  // rating は変えたときだけ渡す。★は人ごとに持つので、自分の uid のキーだけを書く。
+  function updateProperty(id, patch, rating) {
+    var payload = Object.assign({}, patch, {
       updatedBy: uid,
       updatedAt: serverTime()
     });
+    if (rating !== undefined) payload['ratings.' + uid] = rating;
     return propertiesRef().doc(id).update(payload);
   }
 
+  // 物件を消しても配下のコメントは自動では消えないので、まとめて消す。
+  // コメントを読めなかったときも、物件の削除は通す。
   function deleteProperty(id) {
-    return propertiesRef().doc(id).delete();
+    var ref = propertiesRef().doc(id);
+    return ref.collection('comments').get(navigator.onLine === false ? { source: 'cache' } : {})
+      .then(function (snap) { return snap.docs; }, function () { return []; })
+      .then(function (docs) {
+        var batch = db.batch();
+        docs.slice(0, 499).forEach(function (doc) { batch.delete(doc.ref); });
+        batch.delete(ref);
+        return batch.commit();
+      });
   }
 
-  // ★は人ごとに持つので、自分の uid のキーだけを書き換える
   function setRating(id, value) {
-    var update = { updatedBy: uid, updatedAt: serverTime() };
-    update['ratings.' + uid] = value;
-    return propertiesRef().doc(id).update(update);
-  }
-
-  function setStatus(id, status) {
-    return updateProperty(id, { status: status });
+    return updateProperty(id, {}, value);
   }
 
   function subscribeComments(propId, onChange, onError) {
@@ -128,7 +149,7 @@
       .orderBy('createdAt', 'asc')
       .onSnapshot(function (snap) {
         onChange(snap.docs.map(function (doc) {
-          var d = doc.data() || {};
+          var d = doc.data({ serverTimestamps: 'estimate' }) || {};
           return {
             id: doc.id,
             uid: d.uid || '',
@@ -147,38 +168,75 @@
     });
   }
 
-  // 読み込み（インポート）用。まとめ書きするが、バッチ上限に配慮して分割する
+  // 読み込み（インポート）用。{ added, updated, skipped, removed } を返す。
+  //
+  //   merge   … 無い物件を足す。既にある物件は、ファイルのほうが新しいときだけ書き換える。
+  //             古いバックアップを足しても、その後の編集は巻き戻らない。
+  //   replace … ファイルの内容に揃える。先に全部書き終えてから、余った物件を消す。
+  //             途中で通信が切れても「消えただけ」にはならない。
+  //
+  // 既にある物件の「追加した人」と相手の★には触らない。それは本人だけが変えてよい値のため。
   function bulkWrite(properties, mode) {
-    var chunks = [];
-    for (var i = 0; i < properties.length; i += 400) {
-      chunks.push(properties.slice(i, i + 400));
-    }
-
-    var startedAt = Promise.resolve();
-    if (mode === 'replace') {
-      startedAt = propertiesRef().get().then(function (snap) {
-        var batch = db.batch();
-        snap.docs.forEach(function (doc) { batch.delete(doc.ref); });
-        return batch.commit();
+    return propertiesRef().get().then(function (snap) {
+      var existing = {};
+      snap.docs.forEach(function (doc) {
+        existing[doc.id] = Chintai.model.normalize(doc.id, doc.data({ serverTimestamps: 'estimate' }));
       });
-    }
 
-    return chunks.reduce(function (chain, chunk) {
-      return chain.then(function () {
-        var batch = db.batch();
-        chunk.forEach(function (p) {
+      var counts = { added: 0, updated: 0, skipped: 0, removed: 0 };
+      var kept = {};
+      var ops = [];
+
+      properties.forEach(function (p) {
+        var now = p.id ? existing[p.id] : null;
+        if (p.id) kept[p.id] = true;
+        if (now && mode === 'merge' && (p.updatedAt || 0) <= (now.updatedAt || 0)) {
+          counts.skipped++;
+          return;
+        }
+
+        var payload = Object.assign({}, p, { updatedBy: uid, updatedAt: serverTime() });
+        delete payload.id;
+
+        if (now) {
+          delete payload.createdBy;
+          delete payload.createdAt;
+          delete payload.ratings;
+          if (typeof p.ratings[uid] === 'number') payload['ratings.' + uid] = p.ratings[uid];
+          counts.updated++;
+          ops.push(function (batch) { batch.update(propertiesRef().doc(p.id), payload); });
+        } else {
+          payload.createdBy = uid;
+          payload.createdAt = p.createdAt
+            ? firebase.firestore.Timestamp.fromMillis(p.createdAt) : serverTime();
+          counts.added++;
           var ref = p.id ? propertiesRef().doc(p.id) : propertiesRef().doc();
-          var payload = Object.assign({}, p);
-          delete payload.id;
-          payload.updatedBy = uid;
-          payload.updatedAt = serverTime();
-          if (!payload.createdBy) payload.createdBy = uid;
-          if (!payload.createdAt) payload.createdAt = serverTime();
-          batch.set(ref, payload, { merge: mode === 'merge' });
-        });
-        return batch.commit();
+          ops.push(function (batch) { batch.set(ref, payload); });
+        }
       });
-    }, startedAt);
+
+      // 消すのは必ず最後。書き込みが終わる前に消し始めない。
+      if (mode === 'replace') {
+        snap.docs.forEach(function (doc) {
+          if (kept[doc.id]) return;
+          counts.removed++;
+          ops.push(function (batch) { batch.delete(doc.ref); });
+        });
+      }
+
+      // 一度に送れる件数に上限があるので分けて送る
+      var chain = Promise.resolve();
+      for (var i = 0; i < ops.length; i += 400) {
+        (function (chunk) {
+          chain = chain.then(function () {
+            var batch = db.batch();
+            chunk.forEach(function (op) { op(batch); });
+            return batch.commit();
+          });
+        })(ops.slice(i, i + 400));
+      }
+      return chain.then(function () { return counts; });
+    });
   }
 
   Chintai.db = {
@@ -188,11 +246,11 @@
     subscribeMembers: subscribeMembers,
     joinRoom: joinRoom,
     setNickname: setNickname,
+    newPropertyId: newPropertyId,
     addProperty: addProperty,
     updateProperty: updateProperty,
     deleteProperty: deleteProperty,
     setRating: setRating,
-    setStatus: setStatus,
     subscribeComments: subscribeComments,
     addComment: addComment,
     bulkWrite: bulkWrite

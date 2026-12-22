@@ -8,6 +8,10 @@
   var snap = 'peek';
   var SNAPS = ['peek', 'half', 'full'];
   var detailUnsub = null;
+  var detailId = null;
+  var detailCtx = null;
+  var comments = null;      // 開いている物件のコメント。描き直しても読み込み直さない
+  var listScroll = 0;       // 詳細から戻ったときに、一覧を見ていた位置へ戻すため
 
   function $(id) { return document.getElementById(id); }
 
@@ -164,6 +168,7 @@
     $('crosshair').hidden = false;
     $('picker-bar').hidden = false;
     Chintai.map.startPicker(initial);
+    Chintai.nav.sync();
     return new Promise(function (resolve) {
       // 前回の呼び出しが残っていたら、やめた扱いで閉じてから始める
       if (pickerResolve) pickerResolve(null);
@@ -175,6 +180,7 @@
     $('crosshair').hidden = true;
     $('picker-bar').hidden = true;
     Chintai.map.stopPicker();
+    Chintai.nav.sync();
     var resolve = pickerResolve;
     pickerResolve = null;
     if (resolve) resolve(position);
@@ -200,7 +206,6 @@
   // ★は人ごとに持つので、評価がある人ぶんだけ並べる（自分を先頭にする）
   function ratingRowsHtml(p, ctx) {
     var uids = Object.keys(p.ratings).filter(function (u) { return p.ratings[u] > 0; });
-    if (uids.indexOf(ctx.uid) === -1 && p.ratings[ctx.uid] > 0) uids.push(ctx.uid);
     uids.sort(function (a, b) { return a === ctx.uid ? -1 : b === ctx.uid ? 1 : 0; });
     if (!uids.length) return '';
     return '<span class="stars-row">' + uids.map(function (u) {
@@ -213,6 +218,8 @@
     var parts = [];
     if (p.layout) parts.push(p.layout);
     if (p.areaSqm !== null) parts.push(p.areaSqm + '㎡');
+    // 1行に収めたいので短い言い方（RC / SRC など）を使う
+    if (p.structure) parts.push(M.structureShort(p.structure));
     if (p.station) parts.push(p.station + '駅' + (p.walkMin !== null ? ' 徒歩' + p.walkMin + '分' : ''));
     if (p.address && !parts.length) parts.push(p.address);
     return parts.join(' ・ ');
@@ -274,6 +281,19 @@
   }
 
   function showDetail(p, ctx) {
+    // 同じ物件の描き直しか、別の物件を開いたのか。相手が★を付けただけで描き直しは
+    // 起きるので、書きかけのコメントと見ていた位置を引き継がないと途中で消える。
+    var same = isDetailOpen() && detailId === p.id;
+    var typing = same ? $('comment-input') : null;
+    var kept = typing && {
+      text: typing.value, focused: document.activeElement === typing,
+      start: typing.selectionStart, end: typing.selectionEnd
+    };
+    var scroll = same ? els.scroll.scrollTop : 0;
+    if (!isDetailOpen()) listScroll = els.scroll.scrollTop;
+    detailId = p.id;
+    detailCtx = ctx;
+
     var total = M.monthlyTotal(p);
     var initial = M.initialCost(p);
     var age = M.buildingAge(p);
@@ -302,10 +322,14 @@
     els.detailView.innerHTML =
       '<div class="detail__head">' +
         '<h2 class="detail__title">' + escapeHtml(p.name) + '</h2>' +
-        '<span class="tag" style="background:' + M.statusColor(p.status) + '">' +
-          escapeHtml(M.statusLabel(p.status)) + '</span>' +
       '</div>' +
       '<p class="detail__price">' + (total === null ? '—' : M.formatYen(total) + ' / 月') + '</p>' +
+      '<div class="seg detail__status" id="detail-status" role="group" aria-label="検討ステータス">' +
+        M.STATUSES.map(function (s) {
+          return '<button type="button" data-value="' + s.key + '" aria-pressed="' + (s.key === p.status) +
+            '"' + (s.key === p.status ? ' class="is-on"' : '') + '>' + escapeHtml(s.label) + '</button>';
+        }).join('') +
+      '</div>' +
       '<p class="detail__sub">' +
         (p.createdBy ? '追加：' + escapeHtml(nameOf(p.createdBy, ctx)) : '') +
         (p.updatedAt ? '　最終更新：' + escapeHtml(nameOf(p.updatedBy, ctx)) + ' ' + relTime(p.updatedAt) : '') +
@@ -323,6 +347,7 @@
         specRow('初期費用の目安', initial === null ? '' : M.formatYen(initial)) +
         specRow('間取り', escapeHtml(p.layout)) +
         specRow('面積', p.areaSqm === null ? '' : p.areaSqm + '㎡') +
+        specRow('構造', escapeHtml(p.structure)) +
         specRow('築年数', age === null ? '' : age + '年（' + p.builtYear + '年築）') +
         specRow('階', p.floor === null ? '' : p.floor + '階') +
         specRow('最寄駅', escapeHtml([p.line, p.station].filter(Boolean).join(' ')) +
@@ -333,6 +358,11 @@
           (M.isLocationApprox(p) && M.addressLevelLabel(p.addressLevel)
             ? '<br><span class="hint">位置は' +
               escapeHtml(M.addressLevelLabel(p.addressLevel)) + 'までの精度です</span>'
+            : '') +
+          // 位置が確かなときだけ。おおよその位置へ道案内すると、違う場所に着いてしまう。
+          (!M.isLocationApprox(p) && p.lat !== null && p.lng !== null
+            ? '<br><a href="https://www.google.com/maps/search/?api=1&amp;query=' + p.lat + '%2C' + p.lng +
+              '" target="_blank" rel="noopener">地図アプリで開く</a>'
             : '')) +
         specRow('物件ページ', p.url ? '<a href="' + escapeHtml(p.url) + '" target="_blank" rel="noopener">開く</a>' : '') +
         specRow('メモ', p.memo ? escapeHtml(p.memo).replace(/\n/g, '<br>') : '') +
@@ -354,6 +384,12 @@
       handlers.onRate(p.id, v);
     });
 
+    Array.prototype.forEach.call($('detail-status').children, function (b) {
+      b.addEventListener('click', function () {
+        if (b.dataset.value !== p.status) handlers.onStatus(p.id, b.dataset.value);
+      });
+    });
+
     $('detail-back').addEventListener('click', showList);
     $('detail-edit').addEventListener('click', function () { handlers.onEdit(p.id); });
     if ($('detail-fix-location')) {
@@ -363,7 +399,8 @@
     }
     $('comment-send').addEventListener('click', sendComment);
     $('comment-input').addEventListener('keydown', function (e) {
-      if (e.key === 'Enter') sendComment();
+      // 日本語入力の確定の Enter では送らない
+      if (e.key === 'Enter' && !e.isComposing) sendComment();
     });
 
     function sendComment() {
@@ -378,15 +415,37 @@
     els.detailView.hidden = false;
     if (snap === 'peek') setSnap('half');
 
-    if (detailUnsub) detailUnsub();
-    detailUnsub = handlers.onWatchComments(p.id, function (comments) {
-      renderComments(comments, ctx);
-    });
+    els.scroll.scrollTop = scroll;
+    if (kept) {
+      $('comment-input').value = kept.text;
+      if (kept.focused) {
+        $('comment-input').focus({ preventScroll: true });
+        $('comment-input').setSelectionRange(kept.start, kept.end);
+      }
+    }
+
+    if (same) {
+      renderComments();
+    } else {
+      stopComments();
+      detailUnsub = handlers.onWatchComments(p.id, function (list) {
+        comments = list;
+        renderComments();
+      });
+    }
+    Chintai.nav.sync();
   }
 
-  function renderComments(comments, ctx) {
+  function stopComments() {
+    if (detailUnsub) detailUnsub();
+    detailUnsub = null;
+    comments = null;
+  }
+
+  function renderComments() {
     var box = $('comment-list');
-    if (!box) return;
+    var ctx = detailCtx;
+    if (!box || !comments) return;
     if (!comments.length) {
       box.innerHTML = '<p class="hint">まだコメントはありません。</p>';
       return;
@@ -419,9 +478,13 @@
   }
 
   function showList() {
-    if (detailUnsub) { detailUnsub(); detailUnsub = null; }
+    if (!isDetailOpen()) return;
+    stopComments();
+    detailId = null;
     els.detailView.hidden = true;
     els.listView.hidden = false;
+    els.scroll.scrollTop = listScroll;
+    Chintai.nav.sync();
   }
 
   function isDetailOpen() {
@@ -434,6 +497,11 @@
     var layouts = $('f-layouts');
     M.LAYOUTS.forEach(function (l) {
       layouts.appendChild(makeChip(l, l, 'layouts'));
+    });
+
+    var structures = $('f-structures');
+    M.STRUCTURES.forEach(function (s) {
+      structures.appendChild(makeChip(s.short, s.key, 'structures'));
     });
 
     var statuses = $('f-statuses');
@@ -468,7 +536,10 @@
     });
 
     $('f-max-rent').addEventListener('input', function () {
-      handlers.onFilterPatch({ maxRent: M.num(this.value.replace(/[^\d]/g, '')) });
+      // 「8.5万」と打っている途中の「8」や「8.5」で全件が消えないよう、
+      // 家賃としてありえない小さな値はまだ条件にしない
+      var max = M.parseNumber(this.value);
+      handlers.onFilterPatch({ maxRent: max >= 1000 ? max : null });
     });
   }
 
@@ -485,8 +556,12 @@
   }
 
   function syncFilterPanel(f) {
-    $('f-max-rent').value = f.maxRent === null ? '' : String(f.maxRent);
+    // 入力している最中は書き換えない（打った文字が消えるため）
+    if (document.activeElement !== $('f-max-rent')) {
+      $('f-max-rent').value = f.maxRent === null ? '' : String(f.maxRent);
+    }
     markChips($('f-layouts'), f.layouts);
+    markChips($('f-structures'), f.structures);
     markChips($('f-statuses'), f.statuses);
     markChips($('f-rating'), [String(f.minRating)]);
     markChips($('f-rating-who'), [f.ratingWho]);
@@ -496,6 +571,7 @@
     var count = 0;
     if (f.maxRent !== null) count++;
     if (f.layouts.length) count++;
+    if (f.structures.length) count++;
     if (f.minRating > 0) count++;
     if (f.statuses.join(',') !== d.statuses.join(',')) count++;
     els.filterBadge.hidden = count === 0;
@@ -511,15 +587,35 @@
   /* ---------- その他 ---------- */
 
   var toastTimer = null;
-  function toast(message) {
+  // action は { label, onClick }。付けると押せるボタンが出て、長めに表示される。
+  function toast(message, action) {
     els.toast.textContent = message;
+    if (action) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = action.label;
+      b.addEventListener('click', function () { els.toast.hidden = true; action.onClick(); });
+      els.toast.appendChild(b);
+    }
     els.toast.hidden = false;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { els.toast.hidden = true; }, 2600);
+    // 長い文は読み終わるまで残す
+    toastTimer = setTimeout(function () { els.toast.hidden = true; },
+      action ? 10000 : Math.max(2600, message.length * 120));
   }
 
-  function openPanel(id) { $(id).hidden = false; }
-  function closePanel(id) { $(id).hidden = true; }
+  // 圏外と送信待ちの表示。どちらも無ければ何も出さない。
+  function renderSync(offline, pending) {
+    var text = offline ? '圏外です。端末に残っている内容を表示しています' : '';
+    if (pending) text = (offline ? '圏外です。' : '') + '未送信 ' + pending + '件（通信が戻ると自動で送ります）';
+    var pill = $('sync-pill');
+    pill.textContent = text;
+    pill.hidden = !text;
+  }
+
+  function openPanel(id) { $(id).hidden = false; Chintai.nav.sync(); }
+  function closePanel(id) { $(id).hidden = true; Chintai.nav.sync(); }
+  function isPanelOpen(id) { return !$(id).hidden; }
 
   Chintai.ui = {
     init: init,
@@ -533,6 +629,10 @@
     renderRatingInput: renderRatingInput,
     syncFilterPanel: syncFilterPanel,
     toast: toast,
+    renderSync: renderSync,
+    isPanelOpen: isPanelOpen,
+    isPicking: function () { return !$('picker-bar').hidden; },
+    cancelPicker: function () { endPicker(null); },
     openPanel: openPanel,
     closePanel: closePanel,
     escapeHtml: escapeHtml,

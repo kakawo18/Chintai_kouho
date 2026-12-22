@@ -29,6 +29,20 @@
 
   var LAYOUTS = ['1R', '1K', '1DK', '1LDK', '2K', '2DK', '2LDK', '3DK', '3LDK', '4LDK以上'];
 
+  // 建物の構造。隣の音の伝わりやすさ・冬の寒さ・地震のときの揺れが変わるので、
+  // 家賃と同じくらい後悔に効く項目。並べて比べられるように選択式で持つ。
+  // 一覧の1行に収まらないため、短い言い方も一緒に持っておく。
+  var STRUCTURES = [
+    { key: '木造', short: '木造' },
+    { key: '軽量鉄骨造', short: '軽量鉄骨' },
+    { key: '鉄骨造', short: '鉄骨' },
+    { key: '鉄筋コンクリート造', short: 'RC' },
+    { key: '鉄骨鉄筋コンクリート造', short: 'SRC' }
+  ];
+
+  var STRUCTURE_BY_KEY = {};
+  STRUCTURES.forEach(function (s) { STRUCTURE_BY_KEY[s.key] = s; });
+
   // 元のページに住所がどこまで書かれていたか。
   // 物件サイトは番地を伏せていることが多く、そのまま地図に点で置くと
   // 「確かめた位置」と見分けがつかなくなる。どこまで書かれていたかを持っておき、
@@ -78,6 +92,35 @@
     return (STATUS_BY_KEY[key] || STATUS_BY_KEY.interested).color;
   }
 
+  // 構造の書き方はページごとに違う（RC造／鉄筋コン／木造アパート…）。
+  // 選択肢に載っている言い方へ寄せ、当てはまらないものは書かれたまま残す。
+  // 「捨てずに残す」のは、ALC造や壁式PC造のような珍しい構造を失わないため。
+  function normalizeStructure(value) {
+    var s = String(value || '').replace(/\s+/g, '');
+    if (!s) return '';
+    // 全角の英字も同じに扱う（ＲＣ造 と RC造 を分けない）
+    var upper = s.toUpperCase().replace(/[Ａ-Ｚ]/g, function (c) {
+      return String.fromCharCode(c.charCodeAt(0) - 0xFEE0);
+    });
+
+    // 長い言い方から先に見る。「鉄骨鉄筋」を「鉄骨」と取り違えないため。
+    if (upper.indexOf('SRC') !== -1 || s.indexOf('鉄骨鉄筋') !== -1) return '鉄骨鉄筋コンクリート造';
+    if (upper.indexOf('RC') !== -1 || s.indexOf('鉄筋コン') !== -1) return '鉄筋コンクリート造';
+    if (s.indexOf('軽量鉄骨') !== -1 || /軽量S/.test(upper)) return '軽量鉄骨造';
+    // 「S造」も鉄骨造の略。ただし S の一文字だけを見ると別の構造まで巻き込むので、
+    // 丸ごと S造 と書かれている場合に限る。
+    if (s.indexOf('鉄骨') !== -1 || /^S造?$/.test(upper)) return '鉄骨造';
+    if (s.indexOf('木') !== -1) return '木造';
+    return s;
+  }
+
+  // 一覧のように横幅が限られる場所で使う短い言い方。
+  // 選択肢に無い構造は縮めようがないので、書かれたまま出す。
+  function structureShort(value) {
+    var hit = STRUCTURE_BY_KEY[value];
+    return hit ? hit.short : (value || '');
+  }
+
   // 数値欄は空文字を null として保持する（0 と「未入力」を区別するため）
   function num(value) {
     if (value === null || value === undefined || value === '') return null;
@@ -87,6 +130,53 @@
 
   function str(value) {
     return typeof value === 'string' ? value.trim() : '';
+  }
+
+  // 入力欄の文字を数にする。空なら null、数として読めなければ NaN を返す。
+  // 「85,000」「８５０００」「8.5万」「12年」のような書き方をそのまま受け取る。
+  // NaN と null を分けるのは、読めなかった入力を「未入力」として黙って消さないため。
+  function parseNumber(text) {
+    var s = String(text === null || text === undefined ? '' : text)
+      .normalize('NFKC').replace(/[\s,]/g, '');
+    if (!s) return null;
+    if (/^(なし|無し|無)$/.test(s)) return 0;
+
+    var man = s.match(/^[¥\\]?(\d+(?:\.\d+)?)万(\d+)?円?$/);
+    if (man) return Math.round(Number(man[1]) * 10000) + Number(man[2] || 0);
+
+    var plain = s.match(/^(?:[¥\\]|築|徒歩)?(-?\d+(?:\.\d+)?)(?:円|[ヶケかカヵ]月|年|分|階|m2|平米)?$/);
+    return plain ? Number(plain[1]) : NaN;
+  }
+
+  // 築年数の欄には「12」のほかに「2008」と西暦を書く人もいる。
+  // そのまま年数として扱うと築2008年になるため、1900以上は西暦とみなす。
+  function parseBuiltYear(text) {
+    var n = parseNumber(text);
+    if (n === null || isNaN(n)) return n;
+    var year = n >= 1900 ? n : ageToBuiltYear(n);
+    var now = new Date().getFullYear();
+    return Math.floor(year) === year && year >= 1800 && year <= now + 3 ? year : NaN;
+  }
+
+  // 同じ物件ページかどうかを見分けるための形に揃える。
+  // 計測用の付加情報や末尾の / だけが違う URL を、同じものとして扱う。
+  function canonicalUrl(value) {
+    var u;
+    try { u = new URL(str(value)); } catch (e) { return ''; }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+    var params = u.search.replace(/^\?/, '').split('&').filter(function (kv) {
+      return kv && !/^(utm_[^=]*|gclid|yclid|fbclid|_ga|_gl)(=|$)/i.test(kv);
+    }).sort();
+    return u.hostname.replace(/^www\./, '') + u.pathname.replace(/\/+$/, '') +
+      (params.length ? '?' + params.join('&') : '');
+  }
+
+  function findByUrl(properties, url, exceptId) {
+    var key = canonicalUrl(url);
+    if (!key) return null;
+    return properties.filter(function (p) {
+      return p.id !== exceptId && canonicalUrl(p.url) === key;
+    })[0] || null;
   }
 
   // Firestore から読んだ生データを、画面が前提にできる形に整える
@@ -108,6 +198,9 @@
       keyMoneyMonths: num(d.keyMoneyMonths),
       layout: str(d.layout),
       areaSqm: num(d.areaSqm),
+      // 表記のゆれを読み込みの時点で吸収する。書き出した JSON を読み直したときも、
+      // 相手の端末から届いたときも、同じ言い方に揃う。
+      structure: normalizeStructure(d.structure),
       builtYear: num(d.builtYear),
       floor: num(d.floor),
       line: str(d.line),
@@ -221,6 +314,7 @@
     keyword: '',
     maxRent: null,
     layouts: [],
+    structures: [],
     minRating: 0,
     ratingWho: 'any', // 'any' | 'mine' | 'theirs'
     statuses: ['interested', 'scheduled', 'visited'], // 「候補外」は既定で隠す
@@ -242,6 +336,8 @@
 
       if (f.layouts.length && f.layouts.indexOf(p.layout) === -1) return false;
 
+      if (f.structures.length && f.structures.indexOf(p.structure) === -1) return false;
+
       if (f.minRating > 0) {
         var r;
         if (f.ratingWho === 'mine') {
@@ -257,7 +353,7 @@
       }
 
       if (kw) {
-        var hay = [p.name, p.address, p.station, p.line, p.memo].join(' ').toLowerCase();
+        var hay = [p.name, p.address, p.station, p.line, p.structure, p.memo].join(' ').toLowerCase();
         if (hay.indexOf(kw) === -1) return false;
       }
 
@@ -318,12 +414,17 @@
     var data = JSON.parse(text);
     var list = data && Array.isArray(data.properties) ? data.properties : null;
     if (!list) throw new Error('物件データが見つかりませんでした');
-    return list.map(function (raw) { return normalize(raw.id || null, raw); });
+    return list.map(function (raw) {
+      // ID は保存先のパスになるので、使えない文字を含むものは新しく振り直す
+      var id = raw && typeof raw.id === 'string' && /^[\w-]{1,128}$/.test(raw.id) ? raw.id : null;
+      return normalize(id, raw);
+    });
   }
 
   Chintai.model = {
     STATUSES: STATUSES,
     LAYOUTS: LAYOUTS,
+    STRUCTURES: STRUCTURES,
     LINE_GROUPS: LINE_GROUPS,
     ALL_LINES: ALL_LINES,
     ADDRESS_LEVELS: ADDRESS_LEVELS,
@@ -331,12 +432,17 @@
     DEFAULT_FILTER: DEFAULT_FILTER,
     statusLabel: statusLabel,
     statusColor: statusColor,
+    normalizeStructure: normalizeStructure,
+    structureShort: structureShort,
     normalize: normalize,
     num: num,
+    parseNumber: parseNumber,
+    parseBuiltYear: parseBuiltYear,
+    findByUrl: findByUrl,
+    canonicalUrl: canonicalUrl,
     monthlyTotal: monthlyTotal,
     initialCost: initialCost,
     buildingAge: buildingAge,
-    ageToBuiltYear: ageToBuiltYear,
     builtYearToAge: builtYearToAge,
     isLocationApprox: isLocationApprox,
     approxRadius: approxRadius,

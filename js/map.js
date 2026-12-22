@@ -5,8 +5,7 @@
   var TOKYO = [35.681236, 139.767125];
   var UNSURE_COLOR = '#b56a12';   // style.css の --unsure と揃える
   var map = null;
-  var markers = {};       // id -> L.Marker
-  var layer = null;
+  var shown = {};         // id -> { signature, group }
   var selectedId = null;
   var onSelect = function () {};
   var picking = false;
@@ -23,8 +22,6 @@
       maxZoom: 19,
       attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
     }).addTo(map);
-
-    layer = L.layerGroup().addTo(map);
 
     map.on('moveend', function () {
       var c = map.getCenter();
@@ -63,56 +60,95 @@
     });
   }
 
-  // 表示対象は絞り込み後の配列がそのまま渡ってくるので、一覧と地図が食い違うことはない
+  // 表示対象は絞り込み後の配列がそのまま渡ってくるので、一覧と地図が食い違うことはない。
+  // 見た目が変わったピンだけを作り直す。毎回すべて作り直すと、件数が増えたときに
+  // 検索の一文字ごと、相手の編集のたびに地図全体がちらつく。
   function render(properties, currentSelectedId) {
     selectedId = currentSelectedId || null;
-    layer.clearLayers();
-    markers = {};
+    var seen = {};
 
     properties.forEach(function (p) {
       if (p.lat === null || p.lng === null) return;
+      seen[p.id] = true;
+
+      var M = Chintai.model;
       var isSelected = p.id === selectedId;
-      var select = function () { onSelect(p.id); };
+      var approx = M.isLocationApprox(p);
+      var signature = [p.lat, p.lng, M.monthlyTotal(p), p.status, isSelected,
+                       approx && M.approxRadius(p)].join('|');
+      var now = shown[p.id];
+      if (now && now.signature === signature) return;
+      if (now) now.group.remove();
 
-      // 位置が未確定なら、点ではなく範囲で描く。
-      // 番地の分からない住所を1点で示すと、確かめた位置と見分けがつかなくなる。
-      // 「このあたり」と正直に出しておけば、直すべきものが一目で分かる。
-      if (Chintai.model.isLocationApprox(p)) {
-        L.circle([p.lat, p.lng], {
-          radius: Chintai.model.approxRadius(p),
-          color: UNSURE_COLOR,
-          weight: 2,
-          dashArray: '6 5',
-          fillColor: UNSURE_COLOR,
-          fillOpacity: isSelected ? 0.20 : 0.10
-        }).on('click', select).addTo(layer);
-      }
+      shown[p.id] = { signature: signature, group: buildPin(p, isSelected, approx).addTo(map) };
+    });
 
-      var marker = L.marker([p.lat, p.lng], {
-        icon: buildIcon(p, isSelected),
-        zIndexOffset: isSelected ? 1000 : 0
-      });
-      marker.on('click', select);
-      marker.addTo(layer);
-      markers[p.id] = marker;
+    Object.keys(shown).forEach(function (id) {
+      if (seen[id]) return;
+      shown[id].group.remove();
+      delete shown[id];
     });
   }
 
-  function focus(p, zoom) {
+  function buildPin(p, isSelected, approx) {
+    var select = function () { onSelect(p.id); };
+    var group = L.layerGroup();
+
+    // 位置が未確定なら、点ではなく範囲で描く。
+    // 番地の分からない住所を1点で示すと、確かめた位置と見分けがつかなくなる。
+    // 「このあたり」と正直に出しておけば、直すべきものが一目で分かる。
+    if (approx) {
+      L.circle([p.lat, p.lng], {
+        radius: Chintai.model.approxRadius(p),
+        color: UNSURE_COLOR,
+        weight: 2,
+        dashArray: '6 5',
+        fillColor: UNSURE_COLOR,
+        fillOpacity: isSelected ? 0.20 : 0.10
+      }).on('click', select).addTo(group);
+    }
+
+    L.marker([p.lat, p.lng], {
+      icon: buildIcon(p, isSelected),
+      zIndexOffset: isSelected ? 1000 : 0,
+      alt: p.name
+    }).on('click', select).addTo(group);
+    return group;
+  }
+
+  // 上の検索欄と、下から出る一覧（広い画面では左の一覧）に隠れていない範囲。
+  // 地図の中央に合わせるだけだと、選んだ物件が一覧の縁に隠れてしまう。
+  function insets() {
+    if (window.matchMedia('(min-width: 860px)').matches) return { top: 56, left: 400, bottom: 0 };
+    var sheet = parseFloat(getComputedStyle(document.documentElement)
+      .getPropertyValue('--sheet-visible')) || 92;
+    return { top: 56, left: 0, bottom: Math.min(sheet, window.innerHeight * 0.5) };
+  }
+
+  function focus(p) {
     if (!p || p.lat === null || p.lng === null) return;
-    map.setView([p.lat, p.lng], zoom || Math.max(map.getZoom(), 15), { animate: true });
+    // 市区町村までしか分からない物件は、範囲の円が入りきる縮尺で見せる
+    var wide = Chintai.model.isLocationApprox(p) && Chintai.model.approxRadius(p) >= 2000;
+    var zoom = wide ? 12 : Math.max(map.getZoom(), 15);
+    var gap = insets();
+    var center = map.project([p.lat, p.lng], zoom)
+      .subtract([gap.left / 2, (gap.top - gap.bottom) / 2]);
+    map.setView(map.unproject(center, zoom), zoom, { animate: true });
   }
 
   // 一覧が空でないときだけ全体表示にする（0件で世界地図まで引くのを防ぐ）
   function fitAll(properties) {
-    var points = properties
-      .filter(function (p) { return p.lat !== null && p.lng !== null; })
-      .map(function (p) { return [p.lat, p.lng]; });
-    if (!points.length) return false;
-    if (points.length === 1) {
-      map.setView(points[0], 15);
+    var placed = properties.filter(function (p) { return p.lat !== null && p.lng !== null; });
+    if (!placed.length) return false;
+    if (placed.length === 1) {
+      focus(placed[0]);
     } else {
-      map.fitBounds(L.latLngBounds(points), { padding: [48, 48], maxZoom: 16 });
+      var gap = insets();
+      map.fitBounds(L.latLngBounds(placed.map(function (p) { return [p.lat, p.lng]; })), {
+        paddingTopLeft: [gap.left + 48, gap.top + 48],
+        paddingBottomRight: [48, gap.bottom + 24],
+        maxZoom: 16
+      });
     }
     return true;
   }
